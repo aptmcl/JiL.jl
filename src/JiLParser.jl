@@ -5,6 +5,8 @@ const DOT = Symbol(".")
 const DOT_COMMA = Symbol("")
 const OPEN_PARENTHESIS = Symbol("(")
 const CLOSE_PARENTHESIS = Symbol(")")
+const OPEN_BRACKET = Symbol("[")
+const CLOSE_BRACKET = Symbol("]")
 const END_OF_FILE = Symbol("THIS IS THE END OF FILE")
 
 @kwdef mutable struct JiLIO <: IO
@@ -54,7 +56,9 @@ read(eofValue, io::JiLIO) =
       println("Extra ')' ignored")
       read(nil, io)
     elseif token == OPEN_PARENTHESIS
-      readTail(false, io)
+      readTail(false, io, true)
+    elseif token == OPEN_BRACKET
+      readTail(false, io, false)
     elseif token == END_OF_FILE
       eofValue
     else
@@ -62,32 +66,36 @@ read(eofValue, io::JiLIO) =
     end
   end
 
-readTail(dotOkP, io::JiLIO) =
+readTail(dotOkP, io::JiLIO, parenP::Bool) =
   let token = readToken(io)
     if token == END_OF_FILE
       throw(EOFError())
-    elseif token == CLOSE_PARENTHESIS
+    elseif token == CLOSE_PARENTHESIS && parenP
+      list()
+    elseif token == CLOSE_BRACKET && !parenP
       list()
     elseif token == DOT && dotOkP
       let result = read(nil, io),
           newToken = readToken(io)
-        if newToken == CLOSE_PARENTHESIS
+        if newToken == CLOSE_PARENTHESIS && parenP
+          result
+        elseif newToken == CLOSE_BRACKET && !parenP
           result
         else
-          error("Where's the ')'? Got $newToken instead!")
+          error("Where's the '$(parenP ? ")" : "]")'? Got $newToken instead!")
         end
       end
     elseif token == DOT
       #error("'.' immediately after '('")
       # Special treatment of (. inst field)
       let car = read(nil, io),
-          cdr = readTail(true, io)
+          cdr = readTail(true, io, parenP)
         cons(:(.), cons(car, cdr))
       end
     else
       pushToken(token, io)
       let car = read(nil, io),
-          cdr = readTail(true, io)
+          cdr = readTail(true, io, parenP)
         cons(car, cdr)
       end
     end
@@ -115,6 +123,10 @@ readToken(io::JiLIO) =
         OPEN_PARENTHESIS
       elseif ch == ')'
         CLOSE_PARENTHESIS
+      elseif ch == '['
+        OPEN_BRACKET
+      elseif ch == ']'
+        CLOSE_BRACKET
       elseif ch == '"'
         readString(io)
       elseif ch == ';'
@@ -123,18 +135,11 @@ readToken(io::JiLIO) =
       elseif ch == '#'
         readDispatch(io)
       elseif ch == '\''
-        list(Symbol("quote"), read(nil, io))
+        readQuote(io)
       elseif ch == '`'
-        list(Symbol("quasiquote"), read(nil, io))
+        readQuasiquote(io)
       elseif ch == ','
-        let nextch = readChar(io)
-          if nextch == '@'
-            list(Symbol("unquote-splicing"), read(nil, io))
-          else
-            pushChar(nextch, io)
-            list(Symbol("unquote"), read(nil, io))
-          end
-        end
+        readUnquote(io)
       elseif ch == EOF_CHAR
         END_OF_FILE
       else
@@ -173,7 +178,7 @@ readDispatch(io::JiLIO) =
     elseif dispatch == 'S'
       readStructure()
     elseif dispatch == '(' # Vector
-      let elems = readTail(false, io)
+      let elems = readTail(false, io, true)
         vcat(elems...)
       end
     elseif dispatch == '\'' # Syntax
@@ -203,6 +208,22 @@ readDispatch(io::JiLIO) =
     end
   end
 
+readQuote(io::JiLIO) =
+  list(Symbol("quote"), read(nil, io))
+
+readQuasiquote(io::JiLIO) =
+  list(Symbol("quasiquote"), read(nil, io))
+
+readUnquote(io::JiLIO) =
+  let nextch = readChar(io)
+    if nextch == '@'
+        list(Symbol("unquote-splicing"), read(nil, io))
+    else
+        pushChar(nextch, io)
+        list(Symbol("unquote"), read(nil, io))
+    end
+  end
+
   #=
 makeVectorFromList(Cons elems)
         size = elems.length()
@@ -223,7 +244,24 @@ readString(io::JiLIO) =
   let buffer = [], 
       ch
     while !eof(io) && (ch = readChar(io)) != '"'
-      push!(buffer, ch)
+      if ch == '\\' && !eof(io)
+        ch = readChar(io)
+        if ch == 'n'
+          push!(buffer, '\n')
+        elseif ch == 't'
+          push!(buffer, '\t')
+        elseif ch == 'r'
+          push!(buffer, '\r')
+        elseif ch == '\\'
+          push!(buffer, '\\')
+        elseif ch == '"'
+          push!(buffer, '"')
+        else
+          push!(buffer, ch)
+        end
+      else
+        push!(buffer, ch)
+      end
     end
     string(buffer...)
   end
@@ -378,7 +416,7 @@ delimiterP(ch, io) =
   elseif ch == EOF_CHAR
     true
   else
-    ch in "()'\" \t\n\r"
+    ch in "()[]'\" \t\n\r"
   end
 
 whitespaceP(ch) =
