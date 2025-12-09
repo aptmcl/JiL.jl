@@ -225,7 +225,9 @@ tojulia_var(form::Symbol, scope) =
 =#
 
 tojulia_var(form::Symbol, scope) =
-  form
+  form === :_ ?
+    :_x :
+    form
 
 #=
 We also want to allow tuples to be used in let forms, as in let-values
