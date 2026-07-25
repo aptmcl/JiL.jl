@@ -462,4 +462,55 @@ julia> (symbol-macrolet ((x 'foo))
 (foo bar)
 ```
 
+## Source locations and error reporting
+
+JiL records source locations from the reader all the way into the compiled
+code, so the standard Julia tooling sees the `.jil` sources: `functionloc`,
+`@edit`, the profiler, and the debugger point at the `(def ...)` form, and
+stack traces are attributed to the statement (and even the `if` branch)
+that failed. Forms spliced by a macro keep their own location through the
+expansion, so an error inside a `(when ...)` body points at the line the
+user actually wrote; forms freshly built by a macro are attributed to the
+macro call site.
+
+In interactive sessions, JiL also takes over the presentation of stack
+traces:
+
+- Frames of JiL functions render their signatures as s-expressions,
+  e.g. `(apply-twice (:: f risky/lambda:7) (:: x Int64))`.
+- Anonymous functions are named after their context: a `lambda` at line 7
+  of `(def (risky y) ...)` appears as `risky/lambda:7` instead of
+  Julia's `(::var"#12#13")`.
+- Frames belonging to JiL's own machinery are hidden, so `(car (list))`
+  reports `head applied to an empty list` directly above the caller's
+  frame. If hiding them would remove every frame, the full trace is shown.
+
+This is installed automatically when JiL is loaded interactively
+(`install_jil_backtraces`) and `restore_julia_backtraces` undoes it.
+Programmatic `stacktrace()` results and non-interactive error printing are
+unaffected.
+
+A `MethodError` involving JiL functions or JiL data is additionally
+restated in JiL syntax:
+
+```
+julia> (+ (list 1 2) 3)
+ERROR: MethodError: no method matching +(::Cons{Int64}, ::Int64)
+The function `+` exists, but no method is defined for this combination of argument types.
+In JiL syntax, the failed call was (+ (1 2) 3).
+...
+```
+
+Finally, JiL provides error objects in the R7RS mold. A `JiLError`
+carries a message and a list of irritants, and the accessors also accept
+Julia exceptions, so `guard` clauses can inspect whatever was raised:
+
+```scheme
+julia> (guard (e ((error-object? e)
+                  (list (error-object-message e)
+                        (error-object-irritants e))))
+         (raise (JiLError "no such color" (list 'red))))
+("no such color" (red))
+```
+
 

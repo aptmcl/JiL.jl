@@ -684,8 +684,24 @@ end
           frames = frames_of(lam, 1)
         @test frame(frames, Symbol("loctest_lam/lambda:20")).line == 21
       end
+      # Scrubbed JiL frames render their signatures as s-expressions.
+      let frames = JiL.jil_scrub(frames_of(middle, 3))
+        @test any(f -> String(f.func) == "(loctest_middle (:: x Int64))", frames)
+      end
     end
   end
+end
+
+@testset "Error objects" begin
+  @test jilEval"""(guard (e ((error-object? e)
+                             (list (error-object-message e) (error-object-irritants e))))
+                    (raise (JiLError "bad" (list 1 2))))""" == jilEval"""'("bad" (1 2))"""
+  @test jilEval"""(guard (e ((error-object? e) (error-object-message e)))
+                    (car (list)))""" == "head applied to an empty list"
+  @test sprint(showerror, JiLError("no such color", list(42, :red))) == "no such color 42 'red"
+  # MethodErrors involving JiL data are restated in JiL syntax.
+  @test occursin("In JiL syntax, the failed call was (+ (1 2) 3).",
+                 sprint(showerror, MethodError(+, (list(1, 2), 3))))
 end
 
 @testset "Multi-form parsing" begin

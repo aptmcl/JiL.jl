@@ -64,5 +64,6 @@ __init__() = begin
   # The module that loaded this thing first (presumably, Main)
   # needs to have its own copy of JiL's JiL_scope
   isinteractive() && install_jil_backtraces()
+  install_jil_error_hints() # additive, so unconditional
 end
 end

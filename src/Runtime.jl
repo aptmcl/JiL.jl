@@ -32,3 +32,27 @@ const var"*print-level*" = ThreadLocalParameter{Union{Int,Nothing}}(nothing)
 
 const var"*print-length*" = ThreadLocalParameter{Union{Int,Nothing}}(nothing)
 
+#=
+The JiL error object, in the R7RS mold: a message plus irritants (a list,
+but typed Any because lists are defined after this file is included; the
+one-argument form uses an empty tuple for the same reason). Raised with
+(raise (JiLError msg irritants)); the error-object? protocol in Boot2.jil
+also accepts Julia exceptions, so JiL code can inspect either kind.
+=#
+export JiLError
+
+struct JiLError <: Exception
+  msg::String
+  irritants::Any
+end
+
+JiLError(msg::AbstractString) = JiLError(String(msg), ())
+
+Base.showerror(io::IO, e::JiLError) = begin
+  print(io, e.msg)
+  for irritant in e.irritants
+    print(io, " ")
+    irritant isa Symbol ? print(io, "'", irritant) : show(io, irritant)
+  end
+end
+

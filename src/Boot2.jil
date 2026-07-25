@@ -248,6 +248,28 @@
 
 (def (raise e) (throw e))
 
+;; Error objects, in the R7RS mold. JiLError carries a message and a list
+;; of irritants: (raise (JiLError "no such color" (list color))). Julia's
+;; error remains available for message-only errors. The accessors are
+;; liberal and also accept Julia exceptions, so guard clauses can inspect
+;; whatever was raised.
+
+(export error-object? error-object-message error-object-irritants)
+
+(def (error-object? obj) (isa obj Exception))
+
+(def (error-object-message e)
+  (if (isa e JiLError)
+    (. e msg)
+    (if (isa e ErrorException)
+      (. e msg)
+      (string e))))
+
+(def (error-object-irritants e)
+  (if (isa e JiLError)
+    (as-list (. e irritants))
+    (list)))
+
 
 
 ;; Printing facilities
