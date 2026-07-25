@@ -10,10 +10,17 @@ the code with some whitespaces.
 looks_like_lisp(text) = 
   startswith(text, "(")
 
+#=
+Distinguishes hitting the end of the input (e.g., after a stray close
+parenthesis was ignored, or after a trailing comment) from reading an
+actual value: no form should be produced in that case.
+=#
+const reader_eof = gensym("reader_eof")
+
 lisp_read(text, offset=1, filename="nofile", line=1) =
   let parser = JiLIO(input=text, offset=offset, filename=Symbol(filename), line=line)
     try
-      let lisp_form = read(nil, parser)
+      let lisp_form = read(reader_eof, parser)
         (lisp_form, parser.offset)
       end
     catch e
@@ -76,8 +83,13 @@ jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offse
         offset += 1
       else
         let (form, new_offset) = jil_parse_1(text, offset, filename, lineno)
-          push!(forms, LineNumberNode(line_at(text, offset, lineno), Symbol(filename)))
-          (addform!(forms, form); offset = new_offset + 1)
+          if form !== reader_eof
+            push!(forms, LineNumberNode(line_at(text, offset, lineno), Symbol(filename)))
+            addform!(forms, form)
+          end
+          # new_offset is the reader's next unread position (1-based),
+          # which is exactly this loop's convention for offset.
+          offset = new_offset
         end
       end
     end
@@ -89,7 +101,7 @@ debug_lisp_to_julia = false
 jil_parse_1(text, offset, filename="nofile", lineno=1) =
   let line = line_at(text, offset, lineno),
       (lisp_form, new_offset) = lisp_read(text, offset, filename, line)
-    lisp_form isa Expr ?
+    lisp_form === reader_eof || lisp_form isa Expr ?
       (lisp_form, new_offset) :
       let loc = something(sourced_loc(lisp_form), LineNumberNode(line, Symbol(filename))),
           julia_form = Expr(:macrocall, Symbol("@tojulia_toplevel_wrapper"), loc, lisp_form)
@@ -118,8 +130,13 @@ julia_jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno,
           if ast isa Expr && ast.head === :incomplete
             return (ast, new_offset)
           else
-            push!(forms, LineNumberNode(line_at(text, offset + 1, lineno), Symbol(filename)))
-            (addform!(forms, ast); offset = new_offset + 1)
+            if ast !== reader_eof
+              push!(forms, LineNumberNode(line_at(text, offset + 1, lineno), Symbol(filename)))
+              addform!(forms, ast)
+            end
+            # new_offset is the reader's next unread position (1-based);
+            # this loop's offset is a 0-based boundary, hence the -1.
+            offset = new_offset - 1
           end
         end
         while offset < length(text) && isspace(text[offset + 1])

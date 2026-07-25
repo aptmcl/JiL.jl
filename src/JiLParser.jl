@@ -56,7 +56,7 @@ read(eofValue, io::JiLIO) =
   let token = readToken(io)
     if token == CLOSE_PARENTHESIS
       println("Extra ')' ignored")
-      read(nil, io)
+      read(eofValue, io)
     elseif token == OPEN_PARENTHESIS
       let loc = LineNumberNode(io.line, io.filename)
         sourced(readTail(false, io, true), loc)
