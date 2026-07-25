@@ -167,6 +167,49 @@ tojulia(form::Any, scope) = error("Unknown form '$(form)' of type $(typeof(form)
 # Currying
 tojulia(scope::Scope) = form -> tojulia(form, scope)
 
+#=
+Source locations. The reader wraps each compound form in a Sourced carrying
+a LineNumberNode (see Sourced.jl). While lowering, current_loc tracks the
+location of the innermost enclosing form that has one; it provides the
+location for generated macrocalls and for forms that have none of their
+own, e.g., forms freshly built by macros, which are attributed to the
+macro call site.
+=#
+const current_loc = Ref{LineNumberNode}(LineNumberNode(0, :JiL))
+
+with_loc(f, loc::LineNumberNode) =
+  let saved = current_loc[]
+    current_loc[] = loc
+    try
+      f()
+    finally
+      current_loc[] = saved
+    end
+  end
+with_loc(f, loc::Nothing) = f()
+
+loc_or_current(form) = something(sourced_loc(form), current_loc[])
+
+tojulia(form::Sourced, scope) =
+  with_loc(() -> tojulia(unsourced(form), scope), sourced_loc(form))
+
+tojulia(op::Sourced, args, scope) = # compound form in operator position
+  tojulia(unsourced(op), args, scope)
+
+tojulia_var(form::Sourced, scope) = tojulia_var(unsourced(form), scope)
+
+# A sequence of statements, each preceded by its source location when known.
+tojulia_body(forms, scope) =
+  let res = Any[]
+    for form in forms
+      let l = sourced_loc(form)
+        isnothing(l) || push!(res, l)
+        push!(res, tojulia(form, scope))
+      end
+    end
+    res
+  end
+
 # Top-level forms need to be treated specially, as they need to include 
 # all lifted forms during the conversion (mainly local macros that need to be at toplevel).
 tojulia_toplevel(form, scope::Scope) =
@@ -268,7 +311,7 @@ to_julia_op_bound_to(op, init::Any, args, scope) =
   tojulia_functioncall(op, args, scope)
 
 tojulia_macrocall(op, args, scope) =
-  Expr(:macrocall, tojulia(op, scope), LineNumberNode(1, :JiL), tojulia_vector(args, scope)...)
+  Expr(:macrocall, tojulia(op, scope), current_loc[], tojulia_vector(args, scope)...)
 
 tojulia_functioncall(op, args, scope) =
   Expr(:call, tojulia(op, scope), tojulia_vector(args, scope)...)
@@ -290,8 +333,9 @@ tojulia_vector(val, scope) =
 tojulia_tuple(val, scope) =
   tuple(tojulia_vector(val, scope)...)
 
+# Quoted forms become runtime data, so they must not carry source locations.
 tojulia(::Val{:quote}, (expr,), scope) =
-  QuoteNode(expr)
+  QuoteNode(strip_sourced(expr))
 
 tojulia(::Val{:quasiquote}, (expr, ), scope) =
   tojulia(expand_quasiquote(list(:quasiquote, expr)), scope)
@@ -326,7 +370,7 @@ tojulia_parameters(parameters::Pair, body, scope) =
 tojulia_parameters(parameters, body, scope) =
   isempty(parameters) ?
     ([], body, scope) :
-    let p = parameters.head,
+    let p = unsourced(parameters.head),
         ps = parameters.tail
       p isa Cons && p.head === :parameters ? # We need to process the rest first
         let (params, body, scope) = tojulia_parameters(ps, body, scope),
@@ -381,14 +425,24 @@ tojulia(::Val{:λ}, (params, body), scope) =
 
 tojulia(::Val{:lambda}, (parameters, body), scope) =
   let (params, body, scope) = tojulia_parameters(parameters, body, scope)
-    :(($(params...),) -> $(tojulia(body, scope)))
+    Expr(:->,
+         Expr(:tuple, params...),
+         Expr(:block, loc_or_current(body), tojulia(body, scope)))
   end
 
 is_identifier(obj) = obj isa Symbol || (obj isa Cons && obj.head === :(.))
 
 # Definitions
+# The first location gives the method its line (the def form); the second
+# gives the body statement its own line.
+tojulia_method(name, params, body, body_scope, scope) =
+  Expr(:(=),
+       Expr(:call, tojulia_var(name, scope), params...),
+       Expr(:block, current_loc[], loc_or_current(body), tojulia(body, body_scope)))
+
 tojulia(::Val{:def}, (sig, inits...), scope) =
-  let inits = collect(inits),
+  let sig = unsourced(sig),
+      inits = collect(inits),
       init = length(inits) == 1 ? inits[1] : error("Incorrect number of arguments to def")
     if is_identifier(sig)
       let val = tojulia(init, scope)
@@ -400,7 +454,7 @@ tojulia(::Val{:def}, (sig, inits...), scope) =
         let (name, parameters, body) = (sig.head, sig.tail, init),
             (params, body, body_scope) = tojulia_parameters(sig.tail, body, scope)
           add_binding!(name, JiLFunction(params, body, scope), scope)
-          :($(tojulia_var(name, scope))($(params...),) = $(tojulia(body, body_scope)))
+          tojulia_method(name, params, body, body_scope, scope)
         end
       else
         tojulia(list(:def, head(sig), list(:lambda, tail(sig), init)), scope)
@@ -410,11 +464,11 @@ tojulia(::Val{:def}, (sig, inits...), scope) =
         let (name, parameters, body) = (sig.car, list(:(...), sig.cdr), init),
             (params, body, body_scope) = tojulia_parameters(sig.cdr, body, scope)
           add_binding!(name, JiLFunction(params, body, scope), scope)
-          :($(tojulia_var(name, scope))($(params...),) = $(tojulia(body, body_scope)))
+          tojulia_method(name, params, body, body_scope, scope)
         end
       else
         tojulia(list(:def, head(sig), list(:lambda, tail(sig), init)), scope)
-      end      
+      end
     else
       error("Unknown form $(list(:def, sig, init))")
     end
@@ -429,9 +483,12 @@ tojulia(::Val{:var"module-def"}, (mod, sig, body), scope) =
     :($(tojulia(mod, scope)).$(tojulia_var(name, scope))($(params...),) = $(tojulia(body, body_scope)))
   end
 
-# Conditional expressions
+# Conditional expressions. The located blocks let errors inside a branch
+# be attributed to the branch rather than to the whole conditional.
 tojulia(::Val{:if}, (cond, conseq, altern), scope) =
-  :($(tojulia(cond, scope)) ? $(tojulia(conseq, scope)) : $(tojulia(altern, scope)))
+  Expr(:if, tojulia(cond, scope),
+       Expr(:block, loc_or_current(conseq), tojulia(conseq, scope)),
+       Expr(:block, loc_or_current(altern), tojulia(altern, scope)))
 
 # Abstract types
 tojulia(::Val{:type}, (name, supers...), scope) =
@@ -508,7 +565,7 @@ tojulia(::Val{:macro}, (name, params, body), scope) =
       (juparams, body, body_scope) = tojulia_parameters(params, body, scope),
 #      mbody = :($tojulia_toplevel($(tojulia(body, scope)), __module__)),
 #      newmacro = :(macro $(uniquejname)($(juparams...))
-      mbody = :($tojulia_toplevel($(tojulia(body, body_scope)), __scope__)),
+      mbody = :($with_loc(() -> $tojulia_toplevel($(tojulia(body, body_scope)), __scope__), __source__)),
       newmacro = :(macro $(uniquejname)(__scope__, $(juparams...))
          esc($mbody)
       end)
@@ -553,7 +610,7 @@ end
 
 
 tojil_macrocall(name, jilmacro, args, scope) = begin
-  Expr(:macrocall, jilmacro.scope isa ModuleScope ? name : jilmacro.name, LineNumberNode(1, :JiL), scope, args...)
+  Expr(:macrocall, jilmacro.scope isa ModuleScope ? name : jilmacro.name, current_loc[], scope, args...)
 end
 
 ######################################
@@ -618,7 +675,7 @@ tojulia(::Val{:var"symbol-macro"}, (name, body), scope) =
       uniquejname = Symbol(jname, gensym()),
       macroname = Symbol("@", uniquejname),
       newmacro = :(macro $(uniquejname)(__scope__)
-         esc($tojulia_toplevel($(tojulia(list(:quote, body), scope)), __scope__))
+         esc($with_loc(() -> $tojulia_toplevel($(tojulia(list(:quote, body), scope)), __scope__), __source__))
       end)
     #debug_lisp_to_julia && println(" => ", newmacro)
     add_binding!(name, JiLSymbolMacro(macroname, scope, body), scope)
@@ -646,7 +703,7 @@ tojulia(::Val{:global}, (form, ), scope) =
 
 # Blocks
 tojulia(::Val{:begin}, forms, scope) =
-  :(begin $(tojulia_vector(forms, scope)...) end)
+  Expr(:block, tojulia_body(forms, scope)...)
 
 # assignment
 # HACK This needs to check if the binding is global!!!!
@@ -672,7 +729,7 @@ tojulia(::Val{:let}, forms, scope) =
         inits = [tojulia(head(tail(bind)), scope) for bind in binds],
         scope = new_local_scope(names, inits, scope)
       :(let ($(names...),) = ($(inits...),)
-        $(tojulia_vector(body, scope)...)
+        $(tojulia_body(body, scope)...)
         end)
     end
 
@@ -683,7 +740,7 @@ tojulia(::Val{:namedlet}, (name, binds, body...), scope) =
       scope = new_local_scope([name, names...], [missing, inits...], scope)
     :(let $name = missing
         $name($(names...), ) = begin
-          $(tojulia_vector(body, scope)...)
+          $(tojulia_body(body, scope)...)
         end
         $name($(inits...),)
       end)
@@ -702,7 +759,7 @@ tojulia(::Val{:var"let*"}, (binds, body...), scope) =
           end
     let (julia_binds, scope) = tojulia_binds(binds, scope)
       :(let $(julia_binds...)
-         $(tojulia_vector(body, scope)...)
+         $(tojulia_body(body, scope)...)
         end)
     end
   end

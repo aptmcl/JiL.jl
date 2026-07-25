@@ -10,8 +10,8 @@ the code with some whitespaces.
 looks_like_lisp(text) = 
   startswith(text, "(")
 
-lisp_read(text, offset=1) =
-  let parser = JiLIO(input=text, offset=offset)
+lisp_read(text, offset=1, filename="nofile", line=1) =
+  let parser = JiLIO(input=text, offset=offset, filename=Symbol(filename), line=line)
     try
       let lisp_form = read(nil, parser)
         (lisp_form, parser.offset)
@@ -24,6 +24,13 @@ lisp_read(text, offset=1) =
       end
     end
   end
+
+#=
+Line number of the (1-based) offset, given the line number of the start of
+the text. The lineno reported by the parser hook can be 0; treat it as 1.
+=#
+line_at(text, offset, lineno) =
+  max(lineno, 1) + count(==('\n'), SubString(text, 1, thisind(text, max(offset - 1, 0))))
 
 get_parser_for(str) =
   if str == "jil"
@@ -46,7 +53,8 @@ lang_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offs
           parser = get_parser_for(lang)
         isnothing(parser) ?
           (Expr(:incomplete, "No parser found for language '$lang'"), offset) :
-          parser(text, filename, lineno, offset, options)
+          # The #lang: line was stripped, so the text starts one line down.
+          parser(text, filename, max(lineno, 1) + 1, offset, options)
       end
   end
 
@@ -67,7 +75,8 @@ jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offse
       if isspace(text[offset])
         offset += 1
       else
-        let (form, new_offset) = jil_parse_1(text, offset)
+        let (form, new_offset) = jil_parse_1(text, offset, filename, lineno)
+          push!(forms, LineNumberNode(line_at(text, offset, lineno), Symbol(filename)))
           (addform!(forms, form); offset = new_offset + 1)
         end
       end
@@ -77,11 +86,13 @@ jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offse
 
 debug_lisp_to_julia = false
 
-jil_parse_1(text, offset) =
-  let (lisp_form, new_offset) = lisp_read(text, offset)
+jil_parse_1(text, offset, filename="nofile", lineno=1) =
+  let line = line_at(text, offset, lineno),
+      (lisp_form, new_offset) = lisp_read(text, offset, filename, line)
     lisp_form isa Expr ?
       (lisp_form, new_offset) :
-      let julia_form = :(@tojulia_toplevel_wrapper($lisp_form))
+      let loc = something(sourced_loc(lisp_form), LineNumberNode(line, Symbol(filename))),
+          julia_form = Expr(:macrocall, Symbol("@tojulia_toplevel_wrapper"), loc, lisp_form)
         debug_lisp_to_julia && println(" <=> ", julia_form)
         (julia_form, new_offset)
       end
@@ -103,10 +114,11 @@ julia_jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno,
     end
     while offset < length(text)
       if looks_like_lisp(SubString(text, offset + 1))
-        let (ast, new_offset) = jil_parse_1(text, offset + 1)
+        let (ast, new_offset) = jil_parse_1(text, offset + 1, filename, lineno)
           if ast isa Expr && ast.head === :incomplete
             return (ast, new_offset)
           else
+            push!(forms, LineNumberNode(line_at(text, offset + 1, lineno), Symbol(filename)))
             (addform!(forms, ast); offset = new_offset + 1)
           end
         end

@@ -621,6 +621,63 @@ using JiL: truncate, round, floor
                          '(1 2 3 4 5)))""" == jilEval"'(1 2 6 24 120)"
 =#
 end
+
+@testset "Source locations" begin
+  # Quoted forms become plain runtime data: no Sourced wrappers survive.
+  @test jilEval"'(1 2 3)" isa Cons
+  @test jilEval"(car '((1 2) 3))" isa Cons
+
+  # Methods defined in a .jil file know their file and line, stack traces
+  # are attributed to the statement that failed, and forms spliced by a
+  # macro keep their own location through the expansion.
+  let dir = mktempdir(),
+      path = joinpath(dir, "loctest.jil")
+    Base.write(path, join([
+      "#lang:jil",                                          # 1
+      "",                                                   # 2
+      "(def (loctest_inner x)",                             # 3
+      "  (if (> x 0)",                                      # 4
+      "    (error \"boom\")",                               # 5
+      "    x))",                                            # 6
+      "",                                                   # 7
+      "(def (loctest_middle x)",                            # 8
+      "  (loctest_inner (* x 2)))",                         # 9
+      "",                                                   # 10
+      "(macro loctest_when (condition (... actions))",      # 11
+      "  (let ((actions (as-list actions)))",               # 12
+      "    `(if ,condition (begin ,@actions) nothing)))",   # 13
+      "",                                                   # 14
+      "(def (loctest_user x)",                              # 15
+      "  (loctest_when (> x 0)",                            # 16
+      "    (error \"boom in macro body\")))",               # 17
+      ""], "\n"))
+    include(path)
+    let inner = getglobal(Main, :loctest_inner),
+        middle = getglobal(Main, :loctest_middle),
+        user = getglobal(Main, :loctest_user),
+        frames_of(f, args...) =
+          try
+            Base.invokelatest(f, args...)
+            Base.StackTraces.StackFrame[]
+          catch e
+            stacktrace(catch_backtrace())
+          end,
+        frame(frames, name) = first(f for f in frames if f.func === name)
+      @test basename(functionloc(inner)[1]) == "loctest.jil"
+      @test functionloc(inner)[2] == 3
+      @test functionloc(middle)[2] == 8
+      @test functionloc(user)[2] == 15
+      let frames = frames_of(middle, 3)
+        @test basename(String(frame(frames, :loctest_inner).file)) == "loctest.jil"
+        @test frame(frames, :loctest_inner).line == 5
+        @test frame(frames, :loctest_middle).line == 9
+      end
+      let frames = frames_of(user, 1)
+        @test frame(frames, :loctest_user).line == 17
+      end
+    end
+  end
+end
 #=
 (define range
 (case-lambda

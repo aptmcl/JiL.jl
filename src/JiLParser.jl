@@ -16,6 +16,8 @@ const END_OF_FILE = Symbol("THIS IS THE END OF FILE")
     pushedToken=nothing
     pushedChar::Char=NULL_CHAR
     offset::Int=1
+    filename::Symbol=Symbol("nofile")
+    line::Int=1
 end
 
 pushToken(newToken, io::JiLIO) =
@@ -56,9 +58,13 @@ read(eofValue, io::JiLIO) =
       println("Extra ')' ignored")
       read(nil, io)
     elseif token == OPEN_PARENTHESIS
-      readTail(false, io, true)
+      let loc = LineNumberNode(io.line, io.filename)
+        sourced(readTail(false, io, true), loc)
+      end
     elseif token == OPEN_BRACKET
-      readTail(false, io, false)
+      let loc = LineNumberNode(io.line, io.filename)
+        sourced(readTail(false, io, false), loc)
+      end
     elseif token == END_OF_FILE
       eofValue
     else
@@ -108,6 +114,7 @@ readChar(io::JiLIO) =
     EOF_CHAR :
     let c = io.input[io.offset]
       io.offset = nextind(io.input, io.offset)
+      c == '\n' && (io.line += 1)
       c
     end
 

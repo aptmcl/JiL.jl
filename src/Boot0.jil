@@ -36,7 +36,8 @@
 (def (char? obj) (isa obj Char))
 ;;eof-object?
 (def (null? lst) (isa lst Nil))
-(def (pair? obj) (or (isa obj Pair) (isa obj Cons)))
+;; Sourced wraps a Cons with its source location and is transparent for the list API.
+(def (pair? obj) (or (isa obj Pair) (isa obj Cons) (isa obj Sourced)))
 (def (port? obj) (isa obj IOStream))
 (def (procedure? obj) (isa obj Function))
 (def (string? obj) (isa obj AbstractString))
@@ -45,7 +46,7 @@
 (def (vector? obj) (isa obj Vector))
 
 ;; Other predicates
-(def (list? obj) (or (isa obj Nil) (isa obj Cons)))
+(def (list? obj) (or (isa obj Nil) (isa obj Cons) (isa obj Sourced)))
 (def (atom? obj) (not (or (isa obj Pair) (isa obj List))))
 (def (proper-list? lst)
   (or (null? lst)

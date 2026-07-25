@@ -4,6 +4,7 @@ using Unicode
 export debug_lisp_to_julia, install_jil_parser, restore_julia_parser, tojulia, @jil_str, @jilm_str, @jilEval_str, @julia_str
 include("Runtime.jl")
 include("List.jl")
+include("Sourced.jl")
 include("ToJulia.jl")
 include("JiLParser.jl")
 include("LangParser.jl")
@@ -16,11 +17,20 @@ include("Boot2.jil") # More useful macros (define, when, etc)
 include("JOS.jil")   # The JiL Object System, the wrappers written in JiL
 restore_julia_parser()
 
+# The toplevel args interleave LineNumberNodes with the parsed forms.
+single_form(ast) =
+  let forms = ast isa Expr && ast.head == :toplevel ?
+                filter(x -> !(x isa LineNumberNode), ast.args) :
+                [ast]
+    length(forms) == 1 ? forms[1] : nothing
+  end
+
 macro jil_str(str)
-  let (ast, offset) = jil_parse(str, "nofile", 0, 0, false)
-    ast isa Expr && ast.head == :toplevel && length(ast.args) == 1 ?
-      :(clean_expr!((@macroexpand($(ast.args[1]))))) :
-      :(clean_expr!((@macroexpand($ast))))
+  let (ast, offset) = jil_parse(str, "nofile", 0, 0, false),
+      form = single_form(ast)
+    isnothing(form) ?
+      :(clean_expr!((@macroexpand($ast)))) :
+      :(clean_expr!((@macroexpand($form))))
   end
 end
 
@@ -31,10 +41,11 @@ macro jilEval_str(str)
 end
 
 macro jilm_str(str)
-  let (ast, offset) = jil_parse(str, "nofile", 0, 0, false)
-    esc(ast isa Expr && ast.head == :toplevel && length(ast.args) == 1 ?
-          QuoteNode(clean_expr!(macroexpand(__module__, ast.args[1]))) :
-          QuoteNode(clean_expr!(macroexpand(__module__, ast))))
+  let (ast, offset) = jil_parse(str, "nofile", 0, 0, false),
+      form = single_form(ast)
+    esc(isnothing(form) ?
+          QuoteNode(clean_expr!(macroexpand(__module__, ast))) :
+          QuoteNode(clean_expr!(macroexpand(__module__, form))))
   end
 end
 
