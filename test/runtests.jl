@@ -497,7 +497,129 @@ using JiL: truncate, round, floor
                           (swap a b)
                           `(list ,a ,b)))
                       (foo 1 2))""" == jilEval"'(2 1)"
+  @test jilEval"""(let ((bind-to-zero 0))
+                    (define-syntax bind-to-zero
+                      (syntax-rules ()
+                        [(_ id) (define id 0)]))
+                    (bind-to-zero x)
+                    x)""" == 0
+#=
+  @test jilEval"""(let ([f (lambda (x) (+ x 1))])
+                    (let-syntax ([f (syntax-rules ()
+                                      [(_ x) x])]
+                                 [g (syntax-rules ()
+                                      [(_ x) (f x)])])
+                      (list (f 1) (g 1))))""" == jilEval"'(1 2)"
+  @test jilEval"""(let ([f (lambda (x) (+ x 1))])
+                    (letrec-syntax ([f (syntax-rules ()
+                                         [(_ x) x])]
+                                    [g (syntax-rules ()
+                                         [(_ x) (f x)])])
+                      (list (f 1) (g 1))))""" == jilEval"'(1 1)"
+  @test jilEval"""(let ()
+                    (define even?
+                      (lambda (x)
+                        (or (= x 0) (odd? (- x 1)))))
+                    (define-syntax odd?
+                      (syntax-rules ()
+                        [(_ x) (not (even? x))]))
+                    (even? 10))""" == true
 
+  @test jilEval"""(let ()
+                    (define-syntax when
+                      (syntax-rules ()
+                        [(_ test body ...)
+                         (if test
+                           (begin body ...)
+                           unspecified)]))
+                    (define x 0)
+                    (when (> 2 1)
+                      (set! x 42))
+                    x)""" == 42
+  @test jilEval"""(let ()
+                    (define-syntax unless
+                      (syntax-rules ()
+                        [(_ test body ...)
+                         (if test
+                           unspecified
+                           (begin body ...))]))
+                    (define x 0)
+                    (unless (< 2 1)
+                      (set! x 99))
+                    x)""" == 99
+  @test jilEval"""(let ()
+                    (define-syntax inc!
+                      (syntax-rules ()
+                        [(_ var)
+                         (set! var (+ var 1))]))
+                    (define x 5)
+                    (inc! x)
+                    x)""" == 6
+  @test jilEval"""(let ()
+                    (define-syntax swap!
+                      (syntax-rules ()
+                        [(_ a b)
+                         (let ((temp a))
+                           (set! a b)
+                           (set! b temp))]))
+                    (define x 3)
+                    (define y 4)
+                    (swap! x y)
+                    (list x y))""" == jilEval"'(4 3)"
+  @test jilEval"""(let ()
+                    (define-syntax inc-by!
+                      (syntax-rules ()
+                        [(_ var n)
+                         (set! var (+ var n))]))
+                    (define x 10)
+                    (inc-by! x 5)
+                    x)""" == 15
+  @test jilEval"""(let ()
+                    (define-syntax my-or
+                      (syntax-rules ()
+                        [(_ ) false]
+                        [(_ test) test]
+                        [(_ test rest ...)
+                         (let ((result test))
+                           (if result
+                             result
+                             (my-or rest ...)))]))
+                    (my-or false false 3 false))""" == 3
+=#
+#=
+  @test jilEval"""(let ()
+                    (define p (cons 4 5))
+                    (define-syntax p.car
+                      (lambda (x)
+                        (syntax-case x ()
+                          [(_ . rest) #'((car p) . rest)]
+                          [_  #'(car p)])))
+                    p.car)""" == 4
+  @test jilEval"""(let ()
+                    (define p (cons 4 5))
+                    (define-syntax p.car
+                      (make-variable-transformer
+                        (lambda (x)
+                          (syntax-case x (set!)
+                            [(set! _ e) #'(set-car! p e)]
+                            [(_ . rest) #'((car p) . rest)]
+                            [_  #'(car p)]))))
+                    (set! p.car 15)
+                    p)""" == jilEval"'(15 5)"
+  @test jilEval"""(let ()
+                    (define-syntax rec
+                      (lambda (x)
+                        (syntax-case x ()
+                          [(_ x e)
+                           (identifier? #'x)
+                           #'(letrec ([x e]) x)])))
+                    (map (rec fact
+                           (lambda (n)
+                             (if (= n 0)
+                                 1
+                                 (* n (fact (- n 1))))))
+                         '(1 2 3 4 5)))""" == jilEval"'(1 2 6 24 120)"
+=#
 end
 #=
 (define range

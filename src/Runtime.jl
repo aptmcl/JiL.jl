@@ -22,3 +22,13 @@ end
 
 (p::ThreadLocalParameter{T})() where T = get(task_local_storage(), p, p.value)::T
 (p::ThreadLocalParameter{T})(newvalue::T) where T = task_local_storage(p, newvalue)::T
+
+
+const var"*print-readably*" = ThreadLocalParameter{Bool}(false)
+
+const var"*print-escape*" = ThreadLocalParameter{Bool}(true)
+
+const var"*print-level*" = ThreadLocalParameter{Union{Int,Nothing}}(nothing)
+
+const var"*print-length*" = ThreadLocalParameter{Union{Int,Nothing}}(nothing)
+

@@ -1,0 +1,40 @@
+#lang:jil
+
+;;;; psyntax host primitives for JiL (Lisp-on-Julia)
+
+;; 1. void ⇒ Julia’s `nothing`
+(def (void)
+  nothing)
+
+;; 2. pretty-print ⇒ delegate to Julia’s `print`, optionally to a given IO
+(def (pretty-print expr (... port-rest))
+  (if (empty? port-rest)
+      (print expr)
+      (print (first port-rest) expr)))
+
+;; 3. eval-core ⇒ JiL’s `eval` invokes Julia’s evaluator
+(def (eval-core form)
+  (eval (JiL.tojulia_toplevel form)))
+
+;; 4. gensym ⇒ fresh symbols via Julia’s `rand(UInt)` and a counter
+(def --gensym-counter__ 0)
+
+(def (gensym (... maybe-prefix))
+  (let ((n --gensym-counter__))
+    (set! --gensym-counter__ (+ n 1))
+    (let* ((prefix (if (empty? maybe-prefix)
+                       "g"
+                       (string (first maybe-prefix))))
+           (randnum (rand UInt)))            ; Julia’s `rand(UInt)` :contentReference[oaicite:0]{index=0}
+      (Symbol (string prefix "_" (string randnum) "_" (string n))))))
+
+;; 5. symbol-value ⇒ re-eval the bare symbol at top-level
+(def (symbol-value sym)
+  (eval sym))
+
+;; 6. set-symbol-value! ⇒ synthesize a `(set! sym val)` form and eval it
+(def (set-symbol-value! sym val)
+  (eval `(set! ,sym ,val)))
+
+
+
