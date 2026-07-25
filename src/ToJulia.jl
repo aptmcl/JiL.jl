@@ -190,6 +190,27 @@ with_loc(f, loc::Nothing) = f()
 
 loc_or_current(form) = something(sourced_loc(form), current_loc[])
 
+#=
+current_def tracks the name of the innermost definition being lowered, so
+that anonymous functions can be named after their context: a lambda inside
+(def (sign x) ...) at line 23 becomes sign/lambda:23 in stack frames.
+=#
+const current_def = Ref{Union{Symbol, Nothing}}(nothing)
+
+with_def(f, name::Symbol) =
+  let saved = current_def[]
+    current_def[] = name
+    try
+      f()
+    finally
+      current_def[] = saved
+    end
+  end
+
+lambda_name() =
+  Symbol(isnothing(current_def[]) ? "" : string(current_def[], "/"),
+         "lambda:", current_loc[].line)
+
 tojulia(form::Sourced, scope) =
   with_loc(() -> tojulia(unsourced(form), scope), sourced_loc(form))
 
@@ -423,11 +444,22 @@ tojulia_parameter(::Val{:(::)}, (name, type), body, scope) =
 tojulia(::Val{:λ}, (params, body), scope) = 
   tojulia(Val{:lambda}(), (params, body), scope)
 
+#=
+Anonymous functions are lowered to named closures in a let scope of their
+own, so that stack frames show, e.g., sign/lambda:23 instead of #12#13.
+The fresh let scope keeps same-named lambdas (same context and line) from
+merging into one local function with several methods.
+=#
 tojulia(::Val{:lambda}, (parameters, body), scope) =
-  let (params, body, scope) = tojulia_parameters(parameters, body, scope)
-    Expr(:->,
-         Expr(:tuple, params...),
-         Expr(:block, loc_or_current(body), tojulia(body, scope)))
+  let (params, body, scope) = tojulia_parameters(parameters, body, scope),
+      fname = lambda_name()
+    Expr(:let, Expr(:block),
+         Expr(:block,
+              Expr(:(=),
+                   Expr(:call, fname, params...),
+                   Expr(:block, loc_or_current(body),
+                        with_def(() -> tojulia(body, scope), fname))),
+              fname))
   end
 
 is_identifier(obj) = obj isa Symbol || (obj isa Cons && obj.head === :(.))
@@ -436,9 +468,13 @@ is_identifier(obj) = obj isa Symbol || (obj isa Cons && obj.head === :(.))
 # The first location gives the method its line (the def form); the second
 # gives the body statement its own line.
 tojulia_method(name, params, body, body_scope, scope) =
-  Expr(:(=),
-       Expr(:call, tojulia_var(name, scope), params...),
-       Expr(:block, current_loc[], loc_or_current(body), tojulia(body, body_scope)))
+  let jname = tojulia_var(name, scope)
+    Expr(:(=),
+         Expr(:call, jname, params...),
+         Expr(:block, current_loc[], loc_or_current(body),
+              with_def(() -> tojulia(body, body_scope),
+                       jname isa Symbol ? jname : name)))
+  end
 
 tojulia(::Val{:def}, (sig, inits...), scope) =
   let sig = unsourced(sig),

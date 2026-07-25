@@ -650,6 +650,10 @@ end
       "(def (loctest_user x)",                              # 15
       "  (loctest_when (> x 0)",                            # 16
       "    (error \"boom in macro body\")))",               # 17
+      "",                                                   # 18
+      "(def (loctest_lam x)",                               # 19
+      "  ((lambda (v)",                                     # 20
+      "     (error \"boom in lambda\")) x))",               # 21
       ""], "\n"))
     include(path)
     let inner = getglobal(Main, :loctest_inner),
@@ -675,7 +679,40 @@ end
       let frames = frames_of(user, 1)
         @test frame(frames, :loctest_user).line == 17
       end
+      # Anonymous functions are named after their context and source line.
+      let lam = getglobal(Main, :loctest_lam),
+          frames = frames_of(lam, 1)
+        @test frame(frames, Symbol("loctest_lam/lambda:20")).line == 21
+      end
     end
+  end
+end
+
+@testset "Multi-form parsing" begin
+  # Both newline-separated and adjacent Lisp forms must all reach the
+  # reader (an off-by-one used to send the second form to the Julia
+  # parser, which read (bad-user) as bad - user).
+  for text in ["(def (mfp_a) 1)\n(def (mfp_b) 2)", "(+ 1 2)(+ 3 4)"]
+    let (ast, _) = JiL.lang_parse(text, "none", 1, 0, :all),
+        forms = filter(x -> !(x isa LineNumberNode), ast.args)
+      @test length(forms) == 2
+      @test all(f -> f isa Expr && f.head === :macrocall, forms)
+    end
+  end
+end
+
+@testset "Backtrace scrubbing" begin
+  let StackFrame = Base.StackTraces.StackFrame,
+      jilframe = StackFrame(:head, Symbol(joinpath(JiL.jil_src_dir, "List.jl")), 69),
+      userframe = StackFrame(:myfun, Symbol("prog.jil"), 12),
+      lambdaframe = StackFrame(Symbol("myfun/lambda:5"), Symbol("prog.jil"), 6)
+    # JiL-internal frames are dropped; the rest keep their order.
+    let scrubbed = JiL.jil_scrub([jilframe, userframe, lambdaframe])
+      @test [f.func for f in scrubbed] == [:myfun, Symbol("myfun/lambda:5")]
+      @test [f.line for f in scrubbed] == [12, 6]
+    end
+    # An all-internal trace is shown unfiltered rather than empty.
+    @test JiL.jil_scrub([jilframe]) == [jilframe]
   end
 end
 #=
