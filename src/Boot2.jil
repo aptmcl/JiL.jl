@@ -254,35 +254,6 @@
 
 (export display newline write)
 
-show(io::IO, lst::Nil) = 
-  print_type ? 
-    print(io, "List()") :
-    print(io, "()")
-Base.show(io::IO, lst::Cons{T}) where T =
-  begin
-    print_type ?
-      print(io, "List{$T}(") :
-      print(io, "(")
-    show_maybe_symbol(io, head(lst))
-    for e in tail(lst)
-      #print(io, ", ")
-      print(io, " ")
-      show_maybe_symbol(io, e)
-    end
-    print(io, ")")
-  end
-show_maybe_symbol(io, e) =
-  e isa Symbol ? 
-    print(io, e) :
-    show(io, e)
-
-Base.show(io::IO, p::Pair{A,D}) where {A,D} = 
-  print_type ?
-    print(io, "Pair{$A,$D}($(p.car) . $(p.cdr))") :
-    print(io, "($(p.car) . $(p.cdr))")
-
-
-
 (def (display obj) (print obj))
 (def (newline) (println))
 (def (write obj)

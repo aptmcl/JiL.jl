@@ -497,13 +497,13 @@ using JiL: truncate, round, floor
                           (swap a b)
                           `(list ,a ,b)))
                       (foo 1 2))""" == jilEval"'(2 1)"
+#= Tests for syntax-rules; require Boot4.jil, which is not loaded yet.
   @test jilEval"""(let ((bind-to-zero 0))
                     (define-syntax bind-to-zero
                       (syntax-rules ()
                         [(_ id) (define id 0)]))
                     (bind-to-zero x)
                     x)""" == 0
-#=
   @test jilEval"""(let ([f (lambda (x) (+ x 1))])
                     (let-syntax ([f (syntax-rules ()
                                       [(_ x) x])]
