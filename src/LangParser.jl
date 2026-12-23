@@ -33,11 +33,19 @@ lisp_read(text, offset=1, filename="nofile", line=1) =
   end
 
 #=
-Line number of the (1-based) offset, given the line number of the start of
-the text. The lineno reported by the parser hook can be 0; treat it as 1.
+Line number of the (1-based) offset, given the line number of the (1-based)
+start, by default, the start of the text. The lineno reported by the parser
+hook can be 0; treat it as 1.
 =#
-line_at(text, offset, lineno) =
-  max(lineno, 1) + count(==('\n'), SubString(text, 1, thisind(text, max(offset - 1, 0))))
+line_at(text, offset, lineno, start=1) =
+  max(lineno, 1) + count(==('\n'), SubString(text, start, thisind(text, max(offset - 1, 0))))
+
+#=
+Offsets are measured in bytes, not in characters, so they must be compared to
+ncodeunits(text) and not to length(text), which is smaller in non-ASCII text.
+=#
+skip_whitespace(text, index) =
+  something(findnext(!isspace, text, index), ncodeunits(text) + 1)
 
 get_parser_for(str) =
   if str == "jil"
@@ -77,20 +85,16 @@ maybe_wrap_toplevel(forms) =
 
 jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offset, options) =
   let forms = []
-    offset += 1
-    while offset <= length(text)
-      if isspace(text[offset])
-        offset += 1
-      else
-        let (form, new_offset) = jil_parse_1(text, offset, filename, lineno)
-          if form !== reader_eof
-            push!(forms, LineNumberNode(line_at(text, offset, lineno), Symbol(filename)))
-            addform!(forms, form)
-          end
-          # new_offset is the reader's next unread position (1-based),
-          # which is exactly this loop's convention for offset.
-          offset = new_offset
+    offset = skip_whitespace(text, offset + 1)
+    while offset <= ncodeunits(text)
+      let (form, new_offset) = jil_parse_1(text, offset, filename, lineno)
+        if form !== reader_eof
+          push!(forms, LineNumberNode(line_at(text, offset, lineno), Symbol(filename)))
+          addform!(forms, form)
         end
+        # new_offset is the reader's next unread position (1-based),
+        # which is exactly this loop's convention for offset.
+        offset = skip_whitespace(text, new_offset)
       end
     end
     (Expr(:toplevel, forms...), offset)
@@ -120,11 +124,10 @@ end
   
 
 julia_jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offset, options) =
-  let forms = []
-    while offset < length(text) && isspace(text[offset + 1])
-      offset += 1
-    end
-    while offset < length(text)
+  let forms = [],
+      start = offset + 1 # lineno is the number of the line that contains it
+    offset = skip_whitespace(text, start) - 1
+    while offset < ncodeunits(text)
       if looks_like_lisp(SubString(text, offset + 1))
         let (ast, new_offset) = jil_parse_1(text, offset + 1, filename, lineno)
           if ast isa Expr && ast.head === :incomplete
@@ -136,19 +139,18 @@ julia_jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno,
             end
             # new_offset is the reader's next unread position (1-based);
             # this loop's offset is a 0-based boundary, hence the -1.
-            offset = new_offset - 1
+            offset = skip_whitespace(text, new_offset) - 1
           end
-        end
-        while offset < length(text) && isspace(text[offset + 1])
-          offset += 1
         end
       else
         # The Julia chunk ends right before the next line-initial parenthesis,
         # so that it includes the entire line terminator, be it LF or CRLF.
+        # The Julia parser expects the number of the line where the chunk starts.
         let next_lisp = findnext("\n(", text, offset + 1),
+            line = line_at(text, offset + 1, lineno, start),
             (ast, new_offset) = isnothing(next_lisp) ? 
-                                  julia_parser(text, filename, lineno, offset, options) :
-                                  julia_parser(SubString(text, 1, first(next_lisp)), filename, lineno, offset, options)
+                                  julia_parser(text, filename, line, offset, options) :
+                                  julia_parser(SubString(text, 1, first(next_lisp)), filename, line, offset, options)
           if ast isa Expr && ast.head === :toplevel
             # new_offset is already a 0-based boundary, just like offset.
             (append!(forms, ast.args); offset = new_offset)

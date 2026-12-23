@@ -730,6 +730,46 @@ end
   end
 end
 
+@testset "Non-ASCII text" begin
+  # Offsets are in bytes: comparing them to a number of characters used to
+  # silently drop the last forms of the text.
+  let heads(text) = [f.head for f in JiL.lang_parse(text, "none", 1, 0, :all)[1].args
+                     if !(f isa LineNumberNode)],
+      accents = "á"^40
+    @test heads("nat_s = \"$accents\"\n(+ 1 2)\n(+ 3 4)\nnat_x = 1") ==
+          [:(=), :macrocall, :macrocall, :(=)]
+    @test heads("(string \"$accents\")\n(+ 1 2)\n(+ 3 4)") == fill(:macrocall, 3)
+    @test heads("#lang:jil\n(string \"$accents\")\n(+ 1 2)\n(+ 3 4)") == fill(:macrocall, 3)
+    # Whitespace might also need more than one byte.
+    @test heads("\u00a0(+ 1 2)\u00a0\n(+ 3 4)\u00a0") == fill(:macrocall, 2)
+    @test heads("#lang:jil\n\u00a0(+ 1 2)\u00a0\n(+ 3 4)\u00a0") == fill(:macrocall, 2)
+    @test include_string(Main, "nat_f(x) = x\n(nat_f \"$accents\")\n(nat_f 42)") == 42
+  end
+end
+
+@testset "Line numbers of mixed forms" begin
+  let lines(text, lineno=1) = [f.line for f in JiL.lang_parse(text, "none", lineno, 0, :all)[1].args
+                               if f isa LineNumberNode]
+    for eol in ["\n", "\r\n"]
+      @test lines(join(["a = 1", "(+ 1 2)", "b = 2", "c = 3", "", "(+ 3 4)", "d = 4"], eol)) ==
+            [1, 2, 3, 4, 6, 7]
+      @test lines(join(["", "", "a = 1", "(+ 1 2)"], eol)) == [3, 4]
+      @test lines(join(["a = 1", "(+ 1 2)", "b = 2"], eol), 10) == [10, 11, 12]
+    end
+    # When parsing starts in the middle of the text, lineno is about that point.
+    let text = "a = 1\nb = 2\nc = 3"
+      @test JiL.lang_parse(text, "none", 1, 6, :all)[1] == JiL.julia_parser(text, "none", 1, 6, :all)[1]
+    end
+    # Syntax errors in Julia code are also reported in the correct line.
+    @test occursin("none:3:", sprint(showerror,
+      try
+        include_string(Main, "a = 1\n(+ 1 2)\nb = )", "none")
+      catch e
+        e
+      end))
+  end
+end
+
 @testset "Backtrace scrubbing" begin
   let StackFrame = Base.StackTraces.StackFrame,
       jilframe = StackFrame(:head, Symbol(joinpath(JiL.jil_src_dir, "List.jl")), 69),
