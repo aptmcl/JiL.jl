@@ -35,12 +35,17 @@ jil_internal_frame(frame::StackFrame) =
 
 #=
 A frame counts as JiL's when its code was read from a .jil file or its
-function is registered in the Main JiL scope, which covers functions
-defined at the REPL.
+function was defined by a JiL form in the module of the frame, which covers
+functions defined at the REPL.
 =#
 is_jil_frame(frame::StackFrame) =
   endswith(String(frame.file), ".jil") ||
-  haskey(JiL_scope.defs, frame.func)
+  defined_in_jil(something(parentmodule(frame), Main), frame.func)
+
+defined_in_jil(mod, name) =
+  let scope = find_JiL_scope(mod)
+    !isnothing(scope) && haskey(scope.defs, name)
+  end
 
 # Closure types of named lambdas (see lambda_name in ToJulia.jl) print as
 # var"#sign/lambda:23#sign##0"; recover the readable name.
@@ -146,7 +151,7 @@ jil_value_repr(x) =
 
 involves_jil(f, args) =
   try
-    haskey(JiL_scope.defs, nameof(f)) ||
+    defined_in_jil(parentmodule(f), nameof(f)) ||
     any(a -> a isa Union{List, Pair, Sourced, Keyword}, args)
   catch # e.g. functions without a name
     false

@@ -1,6 +1,6 @@
 using JiL
 using Test
-using JiL: truncate, round, floor
+using LinearAlgebra: LinearAlgebra
 
 @testset "JiL.jl" begin
     @test jilEval"(eqv? 'a 'a)" == true
@@ -845,8 +845,8 @@ error_of(f) = try f(); nothing catch e; e isa LoadError ? e.error : e end
   end
   @testset "Loading a package from source" begin
     mktempdir() do dir
-      Base.write(joinpath(dir, "JiLNoPrecompile.jl"),
-                 "__precompile__(false)\nmodule JiLNoPrecompile\nx = 1\nend\n")
+      write(joinpath(dir, "JiLNoPrecompile.jl"),
+            "__precompile__(false)\nmodule JiLNoPrecompile\nx = 1\nend\n")
       push!(LOAD_PATH, dir)
       try
         @test Core.eval(Main, :(import JiLNoPrecompile; JiLNoPrecompile.x)) == 1
@@ -1101,6 +1101,252 @@ end
   end
   @test occursin("Unknown slot option :foo",
                  sprint(showerror, error_of(() -> eval_jil("(defclass BadSlot () ((a :foo 1)))"))))
+end
+
+@testset "Names shared with Base" begin
+  @testset "Exports" begin
+    @test all(n -> getglobal(JiL, n) === getglobal(Base, n),
+              filter(n -> Base.isexported(Base, n), names(JiL)))
+    @test isempty(intersect(names(JiL), names(LinearAlgebra)))
+  end
+  @testset "Julia code uses Base" begin
+    @test floor(2.7) === 2.0
+    @test round(2.567, digits=2) === 2.57
+    @test collect(values(Dict(1 => 2))) == [2]
+    @test sprint(io -> write(io, "a")) == "a"
+    @test sprint(io -> display(TextDisplay(io), 1)) == "1\n"
+    let io = IOBuffer()
+      write(io, "abc")
+      truncate(io, 1)
+      @test String(take!(io)) == "a"
+    end
+  end
+  @testset "JiL code uses JiL" begin
+    @test eval_jil("(list (floor -4.3) (round 7/2) (truncate -4.3))") === eval_jil("(list -5 4 -4)")
+    @test eval_jil("(map floor '(1.5 2.5))") == list(1, 2)
+    @test eval_jil("(apply values '(1 2))") == (1, 2)
+    let output(text) = mktemp() do path, io
+          redirect_stdout(() -> eval_jil(text), io)
+          close(io)
+          read(path, String)
+        end
+      @test output("(write \"a\")") == "\"a\""
+      @test output("(write #\\a)") == "#\\a"
+      @test output("(display \"a\")") == "a"
+    end
+    # The other uses are Julia's
+    @test eval_jil("(round 2.567 (kw digits 2))") === 2.57
+    @test eval_jil("(floor Int8 2.5)") === Int8(2)
+    @test eval_jil("(let ((io (IOBuffer))) (write io \"abc\") (truncate io 1) (String (take! io)))") == "a"
+  end
+  @testset "Definitions of the user" begin
+    for (text, value) in ["(let ((round 3)) round)" => 3,
+                          "(let ((floor (lambda (x) 'mine))) (floor 1))" => :mine,
+                          "((lambda (write) write) 5)" => 5,
+                          "((lambda ((:: display Int)) display) 5)" => 5,
+                          "((lambda ((kw display 1)) display))" => 1,
+                          "((lambda ((... values)) values) 1 2)" => (1, 2),
+                          "((lambda ((parameters (kw round 1)) x) (+ x round)) 1 (kw round 5))" => 6,
+                          "(let loop ((write 1)) (if (> write 3) write (loop (+ write 1))))" => 4,
+                          "(try (error \"a\") display (typeof display))" => ErrorException,
+                          "(let () (define (floor x) (* x 10)) (floor 1))" => 10,
+                          "(let () (def (floor x) (* x 10)) (floor 1))" => 10,
+                          "(let () (define-values (round write) (values 1 2)) (+ round write))" => 3,
+                          # Definitions that are only known after expanding macros
+                          "(let ((c true)) (when c (define truncate 3)) truncate)" => 3,
+                          "(let ((x 1)) (cond ((> x 1) (define write 1)) (else (define write 2))) write)" => 2,
+                          "(macrolet ((m () '(define round 5))) (m) round)" => 5]
+      @test eval_jil(text) == value
+    end
+    let eval_in(mod, text) = include_string(mod, "#lang:jil\n" * text, "none"),
+        new_module(code="") =
+          let mod = Core.eval(Main, :(module $(gensym(:Shared)) using JiL end))
+            include_string(mod, code)
+            mod
+          end
+      # Defined in JiL, also in the same form and with mutual recursion
+      @test eval_in(new_module(), "(def (floor x) (* x 10)) (floor 1)") == 10
+      @test eval_in(new_module(), "(begin (define (floor x) (* x 10)) (floor 1))") == 10
+      @test eval_in(new_module(), "(define (floor x) (if (> x 5) x (floor (* x 10)))) (floor 1)") == 10
+      # Defined or imported in Julia
+      @test eval_in(new_module("floor(x) = 10x"), "(floor 1)") == 10
+      @test eval_in(new_module("module A; export floor; floor(x) = 10x; end; using .A: floor"), "(floor 1)") == 10
+      # When it is ambiguous, Julia explains the problem
+      @test error_of(() -> eval_in(new_module("module A; export floor; floor(x) = 10x; end; using .A"), "(floor 1)")) isa
+            UndefVarError
+      # With recursion
+      for form in ("def", "define", "defconst")
+        @test eval_in(new_module(), "($form floor (lambda (x) (if (> x 5) x (floor (* x 10))))) (floor 1)") == 10
+      end
+      # By a macro of the user
+      @test eval_in(new_module(), "(defmacro (my-define s b) `(define ,s ,b))
+                                   (begin (my-define (write x) (* x 10)) (write 4))") == 40
+      # In the same form
+      for (form, value) in ["(struct round x) (. (round 7) x)" => 7,
+                            "(mutable-struct floor a) (. (floor 3) a)" => 3,
+                            "(defgeneric display (x)) (defmethod display (x) 'shown) (display 1)" => :shown,
+                            "(defclass truncate () ()) (class-name truncate)" => :truncate,
+                            "(defclass P () ((a :initform 1 :reader round))) (round (new P))" => 1]
+        @test eval_in(new_module(), "(begin $form)") == value
+      end
+      # Even when the value is the function from Base
+      @test eval_in(new_module(), "(def round (. Base round)) (round 2.7)") === 3.0
+      @test eval_in(new_module("const floor = Base.floor"), "(floor 2.7)") === 2.0
+      # Methods for the types of the user, added to the function from Base or from JiL
+      @test eval_in(new_module("struct Money end; Base.round(::Money) = :money"), "(round (Money))") == :money
+      @test eval_in(new_module("struct Money end"),
+                    "(module-def JiL (display (:: m Money)) 'money) (display (Money))") == :money
+      # A definition that fails has no effect
+      let mod = new_module()
+        @test_throws Exception eval_in(mod, "(define (floor x) (if))")
+        @test eval_in(mod, "(floor 2.5)") === 2
+      end
+      # Previous uses see the new definition, as with any other name
+      for definition in ("(define (floor x) (* x 10))", "floor(x) = 10x")
+        let mod = new_module()
+          @test eval_in(mod, "(define (f x) (floor x)) (f 1.5)") === 1
+          include_string(mod, definition)
+          @test eval_in(mod, "(f 1.5)") === 15.0
+        end
+      end
+    end
+  end
+  @testset "Julia macros" begin
+    @test eval_jil("(@isdefined floor)")
+    @test eval_jil("(@something nothing (floor 2.5))") === 2
+    @test eval_jil("(module SharedEnums (@enum Operation round other) (def x (string round))) (. SharedEnums x)") == "round"
+    @test eval_jil("(module SharedEnumBlock (@enum Operation (begin round other)) (def x (string round))) (. SharedEnumBlock x)") == "round"
+  end
+  @testset "Efficiency" begin
+    let f = eval_jil("(def (shared-floor x) (floor x)) shared-floor")
+      @test Base.return_types(f, (Float64,)) == [Int]
+    end
+  end
+  @testset "Generic functions" begin
+    @test eval_jil("(module SharedGenerics
+                      (defclass Shown () ((round :initform (round 2.7) :reader truncate)))
+                      (defmethod display ((x Shown)) 'shown)
+                      (defgeneric write (x))
+                      (defmethod write ((x Shown)) 'written)
+                      (def s (new Shown))
+                      (def results (list (display s) (write s) (truncate s) (slot_ref s 'round))))
+                    (. SharedGenerics results)") == list(:shown, :written, 3, 3)
+  end
+end
+
+@testset "Modules" begin
+  @testset "JiL macros in modules" begin
+    Core.eval(Main, :(module MacroUser
+                        using JiL
+                        include_string(MacroUser, """#lang:jil
+                          (define (sign x) (cond ((< x 0) -1) ((> x 0) 1) (else 0)))
+                          (def signs (map sign '(-5 0 5)))""")
+                      end))
+    @test Main.MacroUser.signs == list(-1, 0, 1)
+    @test eval_jil("(module JiLModule
+                      (export jm-inc jm-f)
+                      (macro jm-inc (x) `(+ ,x 1))
+                      (define (jm-f x) (when (> x 0) (jm-inc x)))
+                      (def jm-hidden (jm-f 1)))
+                    (. JiLModule jm-hidden)") == 2
+    @test eval_jil("(module JiLEmpty) (nameof JiLEmpty)") == :JiLEmpty
+    @test eval_jil("(module JiLOuter (module Inner (export in-m) (macro in-m () 42)) (using .Inner) (def x (in-m))) (. JiLOuter x)") == 42
+    @test eval_jil("(module JiLSymbolMacros (export sm-a sm-b) (symbol-macro sm-a 1) (try (symbol-macro sm-b 2) e e))
+                    (using .JiLSymbolMacros)
+                    (list sm-a sm-b)") == list(1, 2)
+    # Errors in a module are located in the form that caused them
+    let trace = try
+          include_string(Main, "(module JiLBroken\n  (def a 1)\n  (def b\n    (car 1)))", "broken.jil")
+        catch
+          stacktrace(catch_backtrace())
+        end
+      @test any(frame -> endswith(String(frame.file), "broken.jil") && frame.line in 3:4, trace)
+    end
+  end
+  @testset "Using modules" begin
+    # In JiL and in Julia, entirely, selectively, and with other names
+    let use(using_form, name="jm-inc") =
+          let mod = Core.eval(Main, :(module $(gensym(:Use)) using JiL end))
+            include_string(mod, "$using_form\n($name 5)\n")
+          end
+      @test use("(using Main.JiLModule)") == 6
+      @test use("using Main.JiLModule") == 6
+      @test use("using Main.JiLModule: var\"jm-inc\"") == 6
+      @test use("import Main.JiLModule: var\"jm-inc\"") == 6
+      @test use("import Main.JiLModule: var\"jm-inc\" as inc", "inc") == 6
+      @test error_of(() -> use("import Main.JiLModule")) isa UndefVarError
+    end
+    @test eval_jil("(using Dates LinearAlgebra) (string (Day 1))") == "1 day"
+    @test error_of(() -> eval_jil("(using NoSuchPackageForJiL)")) isa ArgumentError
+  end
+  @testset "JiL macros and other definitions" begin
+    # LinearAlgebra exports a function cond
+    Core.eval(Main, :(module UsesCond
+                        using JiL, LinearAlgebra
+                        condition = cond([1 0; 0 1])
+                        include_string(UsesCond, "(def x (cond (false 1) (else 2)))")
+                      end))
+    @test (Main.UsesCond.condition, Main.UsesCond.x) == (1.0, 2)
+    # But explicit imports and definitions are respected
+    Core.eval(Main, :(module ImportsCond
+                        using JiL
+                        using LinearAlgebra: cond
+                        when(x) = 10x
+                        include_string(ImportsCond, "(def x (+ (cond (julia \"[1.0 0.0; 0.0 1.0]\")) (when 1)))")
+                      end))
+    @test Main.ImportsCond.x == 11.0
+    # and do not affect the other macros of JiL
+    @test include_string(Main.ImportsCond, "(case 2 ((1) 'a) (else 'b))") == :b
+    @test include_string(Main.ImportsCond, "(guard (e (true 'handled)) (error \"a\"))") == :handled
+    Core.eval(Main, :(module UsesScopedValues using JiL, Base.ScopedValues end))
+    @test include_string(Main.UsesScopedValues,
+                         "(def p (ThreadLocalParameter 1)) (list (parameterize ((p 2)) (p)) (p))") == list(2, 1)
+  end
+  @testset "Modules do not affect each other" begin
+    @test JiL.find_or_create_JiL_scope(Main) !== JiL.JiL_scope
+    eval_jil("(module Redefines (def case 3) (def y case))")
+    @test Main.Redefines.y == 3
+    @test eval_jil("(case 1 ((1) 'a) (else 'b))") == :a
+    @test eval_jil("(module AfterRedefines (def x (case 1 ((1) 'a) (else 'b)))) (. AfterRedefines x)") == :a
+  end
+  @testset "Hints only mention JiL functions" begin
+    let message(f) = Base.invokelatest(sprint, showerror, error_of(f))
+      @test !occursin("In JiL syntax", message(() -> floor("a")))
+      @test occursin("In JiL syntax", message(() -> eval_jil("(define (hinted x y) x) (hinted 1)")))
+    end
+  end
+end
+
+@testset "Packages" begin
+  mktempdir() do dir
+    let package(name, code) =
+          let src = mkpath(joinpath(dir, "packages", name, "src"))
+            write(joinpath(src, "$name.jl"), "module $name\nusing JiL\ninclude(\"code.jil\")\nend\n")
+            write(joinpath(src, "code.jil"), "#lang:jil\n" * code)
+          end,
+        separator = Sys.iswindows() ? ";" : ":"
+      package("JiLTestLib", "
+        (export lib-twice lib-sign)
+        (defmacro (lib-twice x) `(* 2 ,x))
+        (define (lib-sign x) (cond ((< x 0) 'negative) (else 'other)))")
+      package("JiLTestApp", "
+        (using JiL)
+        (using JiLTestLib)
+        (define (app x) (when (> x 0) (let ((y (lib-twice x))) (macrolet ((q (z) `(+ ,z 1))) (q y)))))
+        (define (app-round x) (define r (round x)) (+ r 1))
+        (defclass AppPoint () ((x :initform 1 :reader app-x)))")
+      # The depot is temporary, to not leave the precompiled packages behind.
+      let script = "using JiL, JiLTestApp\n" *
+                   "(print (list ((. JiLTestApp app) 5) ((. JiLTestApp app-round) 2.7) (cond (false 1) (else 2))))",
+          path = joinpath(dir, "script.jl"),
+          command = addenv(`$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no -e "using JiL; include(raw\"$path\")"`,
+                           "JULIA_LOAD_PATH" => join([joinpath(dir, "packages"), "@", "@stdlib"], separator),
+                           "JULIA_DEPOT_PATH" => join([joinpath(dir, "depot"); DEPOT_PATH], separator))
+        write(path, script)
+        @test readchomp(command) == "(11 4 2)"
+      end
+    end
+  end
 end
 #=
 (define range

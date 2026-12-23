@@ -462,6 +462,48 @@ julia> (symbol-macrolet ((x 'foo))
 (foo bar)
 ```
 
+## Modules and packages
+
+JiL code can be used in any module or package. The macros defined in JiL (e.g.,
+`define`, `cond`, `when`) are available in all JiL forms, provided that the module
+includes `using JiL`. They are not exported as Julia names, so they do not conflict
+with other packages: after `using JiL, LinearAlgebra`, `(cond ...)` is JiL's macro,
+while `cond(A)` is the function from LinearAlgebra.
+
+A module can also define macros for others to use. They need to be exported, like
+any other name, and it does not matter whether they are then imported in JiL or in
+Julia.
+
+```scheme
+julia> (module Incs
+         (export inc)
+         (macro inc (x) `(+ ,x 1)))
+Main.Incs
+
+julia> (using .Incs)
+
+julia> (inc 5)
+6
+```
+
+A few names have different meanings in JiL and in Julia: `floor`, `round`, `truncate`,
+`display`, `write`, and `values`. In Julia code, they are the ones from Julia and, in
+JiL forms, they are the ones from JiL:
+
+```scheme
+julia> round(2.7)
+3.0
+
+julia> (round 2.7)
+3
+```
+
+If the module has its own definition for one of these names, or imports a different one,
+then that is the one used in both languages. Importing Julia's own version (e.g., with
+`using Base: round`) does not change the meaning in JiL forms, but `(def round (. Base round))`
+does. To extend JiL's `display` and `write` with methods for other types, use, e.g.,
+`(module-def JiL (display (:: p Point)) ...)`.
+
 ## Source locations and error reporting
 
 JiL records source locations from the reader all the way into the compiled

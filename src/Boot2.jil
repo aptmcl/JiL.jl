@@ -9,7 +9,12 @@
 
 ;;Redefined to fully support Scheme's cond:
 
+;;The macros of JiL expand to %cond because the user might import another cond, e.g.,
+;;from LinearAlgebra.
 (macro cond clauses
+  `(%cond ,@clauses))
+
+(macro %cond clauses
   (if (null? clauses)
     'false
     (let ((clause (car clauses))
@@ -23,21 +28,21 @@
             `(let ((,value ,(car clause)))
                (if (! (=== ,value false)) ;;Not ==, because (== 0 false). Avoids Julia's TypeError: non-boolean used in boolean context
                  (,(caddr clause) ,value)
-                 (cond ,@rest))))
+                 (%cond ,@rest))))
           (if (null? (cdr clause))
             (let ((value (gensym)))
               `(let ((,value ,(car clause)))
                  (if (! (=== ,value false)) ;;Same as above
                    ,value
-                   (cond ,@rest))))
+                   (%cond ,@rest))))
             `(if ,(car clause)
                (begin ,@(cdr clause))
-               (cond ,@rest))))))))
+               (%cond ,@rest))))))))
 
 (macro case (key . clauses)
   (let ((val (gensym)))
     `(let ((,val ,key))
-       (cond ,@(map (lambda (clause)
+       (%cond ,@(map (lambda (clause)
                       (let ((body (if (and (pair? (cdr clause)) (eq? (cadr clause) '=>)) ;; (datums => function)
                                     `((,(caddr clause) ,val))
                                     (cdr clause))))
@@ -123,11 +128,11 @@
 (def (apply f args)
   (f (... args)))
 
-(export cond case when unless letrec letrec* do 
-        define defmacro apply)
+;; The macros of JiL are not exported because they are available in all JiL code.
+(export apply)
 
 
-(export promise make-promise promise? delay force delay-force)
+(export promise make-promise promise? force)
 
 (mutable-struct promise
   function 
@@ -163,7 +168,7 @@
 
 
 ;; Multiple values
-(export define-values values)
+;; values is not exported, see names_shared_with_base
 
 (def (values (... args)) (tuple (... args)))
 
@@ -236,27 +241,27 @@
 ;; 
 ;; (with (lambda () (f 12)) radix 2 print-length 10)
 
-(export parameterize)
 
+;;JiL is explicit because other modules, e.g., Base.ScopedValues, export another with
 (macro parameterize (bindings . body)
   (if (null? bindings)
     `(begin ,@body)
     (let ((binding (car bindings)))
-      `(with (lambda () (parameterize ,(cdr bindings) ,@body)) ,(car binding) ,(cadr binding)))))
+      `((. JiL with) (lambda () (parameterize ,(cdr bindings) ,@body)) ,(car binding) ,(cadr binding)))))
 
 
-(export guard raise)
+(export raise)
 
 (macro guard (var&cond-clauses . body)
   (let ((var (car var&cond-clauses))
         (cond-clauses (cdr var&cond-clauses)))
     `(try (begin ,@body)
           ,var
-          (cond ,@cond-clauses
-                ;; An exception that no clause handles must not be lost
-                ,@(if (any (lambda (clause) (eq? (car clause) 'else)) cond-clauses)
-                    '()
-                    '((else (rethrow))))))))
+          (%cond ,@cond-clauses
+                 ;; An exception that no clause handles must not be lost
+                 ,@(if (any (lambda (clause) (eq? (car clause) 'else)) cond-clauses)
+                     '()
+                     '((else (rethrow))))))))
 
 (def (raise e) (throw e))
 
@@ -286,7 +291,7 @@
 
 ;; Printing facilities
 
-(export display newline write)
+(export newline) ;; display and write are not exported, see names_shared_with_base
 
 (def (display obj) (print obj))
 (def (newline) (println))

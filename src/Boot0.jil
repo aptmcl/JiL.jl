@@ -176,7 +176,7 @@
         exact-integer-sqrt exact
         floor/ floor-quotient floor-remainder
         truncate/ truncate-quotient truncate-remainder
-        floor ceiling truncate round 
+        ceiling ;;floor, truncate, and round are not exported, see names_shared_with_base
         square expt
         =)
 
@@ -219,10 +219,11 @@
 (def (truncate-quotient n1 n2) (div n1 n2))
 (def (truncate-remainder n1 n2) (rem n1 n2))
 
-(def (floor n) ((. Base floor) Int n))
+;;Restricted to Real so that the methods that users add to Base's functions are also used
+(def (floor (:: n Real)) ((. Base floor) Int n))
 (def (ceiling n) (ceil Int n))
-(def (truncate n) (trunc Int n))
-(def (round n) ((. Base round) Int n))
+(def (truncate (:: n Real)) (trunc Int n))
+(def (round (:: n Real)) ((. Base round) Int n))
 
 (def (expt b e) (^ b e))
 (def (square n) (* n n))

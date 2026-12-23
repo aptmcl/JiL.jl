@@ -1,6 +1,27 @@
 
 export with, ThreadLocalParameter
 
+#=
+Names that JiL and Base define differently. If JiL exported them, they would be
+ambiguous after `using JiL`, making them unusable even in Julia code. Therefore,
+they are not exported, so Julia code sees the ones in Base. In JiL code, the
+compiler wraps these names with jil_version, which replaces the ones in Base by the
+ones in JiL and preserves all others, e.g., those defined by the user.
+=#
+const names_shared_with_base = (:floor, :round, :truncate, :display, :write, :values)
+
+# JiL only gives a different meaning to calls with one argument, e.g., (write "a"),
+# and these methods are defined in the Boot files. The others are just Julia's.
+for name in setdiff(names_shared_with_base, (:values,))
+  @eval $name(args...; kwargs...) = Base.$name(args...; kwargs...)
+end
+function values end
+
+jil_version(value) = value
+for name in names_shared_with_base
+  @eval jil_version(::typeof(Base.$name)) = $name
+end
+
 function with(f, p, newvalue)
   oldvalue = p()
   p(newvalue)

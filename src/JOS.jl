@@ -254,7 +254,7 @@ pad_with_top(specializers, n) =
 The initialization protocol
 =#
 macro defgeneric(form, comb=:standard)
-  let name = form.args[1],
+  let name = plain_name(form.args[1]),
       params = form.args[2:end],
       combination = Dict(:standard=>:StandardMethodCombination,
                          :and=>:AndMethodCombination,
@@ -330,7 +330,7 @@ macro defmethod(form)
 end
   
 macro defmethod(role, form)
-  let name = form.args[1].args[1],
+  let name = plain_name(form.args[1].args[1]),
       params = form.args[1].args[2:end],
       paramnames = [p isa Symbol ? p : p.args[1] for p in params],
       # One specializer per parameter, so that each one is matched with its argument
@@ -341,7 +341,8 @@ macro defmethod(role, form)
                   :after=>:MethodRoleIsAfter)[role]
      esc(
       quote
-        (@isdefined $name) || @defgeneric($name($paramnames...))
+        # The name might be defined but not as a generic function, e.g., in Base
+        (@isdefined $name) && $is_instance($name) || @defgeneric($name($(paramnames...)))
         add_method!($name, 
                      new(MultiMethod,
                           specializers=[$(paramtypes...)],
@@ -546,6 +547,7 @@ macro defclass(name, supers, slots, extra...)
       #slots = [s.args[1] isa Symbol ? :([$(s.args[1])=missing, $(s.args[2:end]...)]) : s for s in slots], # add inits
       slots = map(maybe_expand_assign, slots), # add initforms
       slots = slots, # expand setters TODO
+      slots = [:([$(plain_name(s.args[1])), $(s.args[2:end]...)]) for s in slots],
       # Now, we can extract the info
       inits = [:(()->$(opt.args[2]))
                for s in slots for opt in s.args[2:end] if opt.args[1] ===:initform],

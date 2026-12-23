@@ -24,20 +24,17 @@ are not yet considering.
 abstract type Scope end
 
 struct ModuleScope <: Scope
-  name::Symbol
+  mod::Module
   defs::Dict{Symbol, Any}
   # Julia macros can only be defined at the top level.
   # This means that local macros must be lifted.
   lifted_forms::Vector{Expr}
-  exports::Vector{Symbol}
 end
 
-new_module_scope(name) =
-  ModuleScope(name, Dict{Symbol, Any}(), Expr[], Symbol[])
+new_module_scope(mod) =
+  ModuleScope(mod, Dict{Symbol, Any}(), Expr[])
 
-module_name(m::ModuleScope) = m.name
-
-const JiL_scope = new_module_scope(nameof(@__MODULE__))
+const JiL_scope = new_module_scope(@__MODULE__)
 
 print_scope_defs(io, defs) = begin
   for (k, v) in defs
@@ -47,7 +44,7 @@ end
 
 Base.show(io::IO, scope::ModuleScope) =
   begin
-    println(io, "Scope:", scope.name)
+    println(io, "Scope:", nameof(scope.mod))
     #print_scope_defs(io, scope.defs)
   end
 
@@ -106,8 +103,6 @@ lift!(form, scope) =
     push!(scope.lifted_forms, form)
   end
 
-scope_module_name(s) = top_scope(s).name
-
 # Bindings
 
 add_binding!(name, init, scope) =
@@ -115,17 +110,49 @@ add_binding!(name, init, scope) =
 
 get_binding(name, scope::ModuleScope) =
   get(scope.defs, name) do
-    #This is used to detect JiL macros, so I'm not sure it makes sense to search 
-    #for Julia bindings, as they might not even exist yet.
-    nothing
-    #=let token = string(name)
-      '.' in token ?
-        let (modname, name) = split(token, '.')
-          getglobal(eval(Symbol(modname)), Symbol(name))
-        end :
-      getglobal(Main, name)
-    end =#
+    find_macro(name, scope.mod)
   end
+
+#=
+Macros are found through the bindings of the module, just like Julia does with its
+own. Thus, it does not matter how the module got them (e.g., with using or import,
+in JiL or in Julia). The macros of JiL are a special case: they are available in all
+JiL code, unless the module defines or explicitly imports something with that name.
+=#
+find_macro(name, mod) =
+  let jil_macro = macro_or_nothing(get(JiL_scope.defs, name, nothing)),
+      value = global_value(mod, name),
+      module_macro = macro_from_value(value)
+    !isnothing(module_macro) ? module_macro :
+    isnothing(jil_macro) || declares(mod, name) ? nothing :
+    jil_macro
+  end
+
+# In the latest world, because the module might have changed during the expansion.
+global_value(mod, name) =
+  Base.invokelatest(isdefined, mod, name) ?
+    Base.invokelatest(getglobal, mod, name) :
+    nothing
+
+# Whether the module defines or explicitly imports the name, instead of just getting
+# it from the exports of a module that it uses.
+declares(mod, name) =
+  !Base.is_some_implicit(Base.invokelatest(Base.binding_kind, mod, name))
+
+# The name of a JiL macro is bound to the function of the corresponding Julia macro,
+# which was defined in the module that has the scope where the JiL macro is registered.
+macro_from_value(value) = nothing
+macro_from_value(f::Function) =
+  startswith(String(nameof(f)), "@") ?
+    let scope = find_JiL_scope(parentmodule(f)),
+        is_macro_of_f(def) = !isnothing(macro_or_nothing(def)) && def.name === nameof(f)
+      isnothing(scope) ?
+        nothing :
+        let name = findfirst(is_macro_of_f, scope.defs)
+          isnothing(name) ? nothing : scope.defs[name]
+        end
+    end :
+    nothing
 
 get_binding(name, scope::LocalScope) =
   get(scope.defs, name) do
@@ -182,6 +209,9 @@ struct JiLSymbolMacro
   scope
   body
 end
+
+macro_or_nothing(def) = nothing
+macro_or_nothing(def::Union{JiLMacro, JiLSymbolMacro}) = def
 
 Base.show(io::IO, m::JiLSymbolMacro) =
   begin
@@ -370,10 +400,36 @@ tojulia(form::Symbol, scope) =
   tojulia_var_bound_to(form, get_binding(form, scope), scope)
 
 tojulia_var_bound_to(form, init::JiLSymbolMacro, scope) =
-  tojil_macrocall(form, init, (), scope)
+  tojil_macrocall(init, (), scope)
 
+# The names shared with Base need to be translated, unless they are local variables or
+# the module has its own definition, which might even be, e.g., (def round (. Base round)).
 tojulia_var_bound_to(form, init::Any, scope) =
-  tojulia_var(form, scope)
+  let var = tojulia_var(form, scope)
+    form in names_shared_with_base &&
+    !is_local_variable(form, scope) &&
+    !owns_binding(top_scope(scope).mod, form) ?
+      Expr(:call, jil_version_ref, var) :
+      var
+  end
+
+const jil_version_ref = GlobalRef(@__MODULE__, :jil_version)
+
+is_local_variable(name, scope::LocalScope) =
+  haskey(scope.defs, name) || is_local_variable(name, scope.parent)
+is_local_variable(name, scope) = false
+
+owns_binding(mod, name) =
+  Base.invokelatest(isdefined, mod, name) &&
+  Base.invokelatest(Base.binding_module, mod, name) === mod
+
+# The names in an argument of a Julia macro, which might have been translated. The ones
+# inside calls remain translated because they are meant to be evaluated.
+plain_name(name) = name
+plain_name(form::Expr) =
+  form.head === :call && form.args[1] == jil_version_ref ? form.args[2] :
+  form.head in (:block, :tuple, :vect) ? Expr(form.head, map(plain_name, form.args)...) :
+  form
 
 # Cons means that we have a combination (either a special form, or a macro or function call)
 tojulia(form::Cons, scope) =
@@ -393,13 +449,15 @@ tojulia(::Val{op}, args, scope) where {op} =
   to_julia_op_bound_to(op, get_binding(op, scope), args, scope)
 
 to_julia_op_bound_to(op, init::JiLMacro, args, scope) =
-  tojil_macrocall(op, init, args, scope)
+  tojil_macrocall(init, args, scope)
 
 to_julia_op_bound_to(op, init::Any, args, scope) =
   tojulia_functioncall(op, args, scope)
 
 tojulia_macrocall(op, args, scope) =
-  Expr(:macrocall, tojulia(op, scope), current_loc[], tojulia_vector(args, scope)...)
+  Expr(:macrocall, tojulia(op, scope), current_loc[],
+       # An isolated name might not be a variable, e.g., in (@isdefined floor)
+       map(plain_name, tojulia_vector(args, scope))...)
 
 tojulia_functioncall(op, args, scope) =
   Expr(:call, tojulia(op, scope), tojulia_vector(args, scope)...)
@@ -413,7 +471,7 @@ tojulia(::Val{:(...)}, (name,), scope) =
   Expr(:(...), tojulia(name, scope))
 
 tojulia(::Val{:kw}, (name, init), scope) =
-  Expr(:kw, tojulia(name, scope), tojulia(init, scope))
+  Expr(:kw, tojulia_var(name, scope), tojulia(init, scope))
 
 tojulia_vector(val, scope) =
   [tojulia(e, scope) for e in val]
@@ -477,7 +535,7 @@ tojulia_parameters(parameters, body, scope) =
     end
 
 tojulia_parameter(name::Symbol, body, scope) =
-  tojulia(name, scope),
+  tojulia_var(name, scope),
   body, 
   new_local_scope([name], [missing], scope)
 
@@ -485,12 +543,12 @@ tojulia_parameter(p::Cons, body, scope) =
   tojulia_parameter(Val{p.head}(), p.tail, body, scope)
 
 tojulia_parameter(::Val{:(...)}, (name,), body, scope) =
-  Expr(:(...), tojulia(name, scope)),
+  Expr(:(...), tojulia_var(name, scope)),
   body, 
   new_local_scope([name], [missing], scope)
 
 tojulia_parameter(::Val{:kw}, (name, init), body, scope) =
-  Expr(:kw, tojulia(name, scope), tojulia(init, scope)),
+  Expr(:kw, tojulia_var(name, scope), tojulia(init, scope)),
   body,
   new_local_scope([name], [init], scope)
 
@@ -508,7 +566,7 @@ tojulia(::Val{:var"&key"}, expr, body, scope) =
   end
 
 tojulia_parameter(::Val{:(::)}, (name, type), body, scope) =
-  Expr(:(::), tojulia(name, scope), tojulia(type, scope)),
+  Expr(:(::), tojulia_var(name, scope), tojulia(type, scope)),
   body,
   new_local_scope([name], [missing], scope)
 
@@ -653,20 +711,22 @@ A second problem, which I was hoping to avoid by resorting to Julia macros, is h
 
 For now, let's just experiment a bit.
 =#  
-find_or_create_JiL_scope(mod) = begin #print("Finding jil scope in $mod ")
-  isdefined(mod, :JiL_scope) ?
-    (#=println("FOUND"); =#mod.JiL_scope) :
-    let modscope = nameof(mod) === :Main ? JiL_scope : new_module_scope(nameof(mod))
-      #println("NOT FOUND")
-      #=
-      Should we add bindings?
-      for exp in used_scope.exports
-        add_binding!(exp, get_binding(exp, used_scope), scope)
-      end =#
-      mod.eval(:(global JiL_scope = $(QuoteNode(modscope))))
-      modscope
-    end
-    end
+
+#=
+Each module has its own scope, which is a global of the module so that it is saved
+when the module is precompiled.
+=#
+find_JiL_scope(mod) =
+  let scope = global_value(mod, :JiL_scope)
+    scope isa ModuleScope ? scope : nothing
+  end
+
+find_or_create_JiL_scope(mod) =
+  let scope = find_JiL_scope(mod)
+    isnothing(scope) ?
+      Core.eval(mod, :(const JiL_scope = $(new_module_scope(mod)))) :
+      scope
+  end
 
 tojulia(::Val{:macro}, (name, params, body...), scope) =
   let jname = tojulia_var(name, scope),
@@ -719,9 +779,10 @@ module Scratch
 end
 
 
-tojil_macrocall(name, jilmacro, args, scope) = begin
-  Expr(:macrocall, jilmacro.scope isa ModuleScope ? name : jilmacro.name, current_loc[], scope, args...)
-end
+# The macro is identified by the module where it was defined because its name might
+# not be visible or might have other meanings in the module that is using it.
+tojil_macrocall(jilmacro, args, scope) =
+  Expr(:macrocall, GlobalRef(top_scope(jilmacro.scope).mod, jilmacro.name), current_loc[], scope, args...)
 
 ######################################
 #=
@@ -791,7 +852,11 @@ tojulia(::Val{:var"symbol-macro"}, (name, body), scope) =
     add_binding!(name, JiLSymbolMacro(macroname, scope, body), scope)
     scope isa ModuleScope ?
       Expr(:toplevel, newmacro, :($jname = $macroname)) :
-      (lift!(newmacro, scope); :nothing)
+      begin
+        lift!(newmacro, scope)
+        scope isa GlobalScope{ModuleScope} && lift!(:($jname = $macroname), scope)
+        :nothing
+      end
   end
 
 #=
@@ -809,7 +874,9 @@ tojulia(::Val{:var"symbol-macrolet"}, (binds, body...), scope) =
 
 # Globals
 tojulia(::Val{:global}, (form, ), scope) = 
-  let ast = tojulia(form, global_form_scope(scope)),
+  let ast = form isa Symbol ?
+              tojulia_var(form, scope) :
+              tojulia(form, global_form_scope(scope)),
       name = global_name(ast),
       topscope = top_scope(scope)
     # A mere declaration must not replace, e.g., an existing macro.
@@ -913,47 +980,26 @@ tojulia(::Val{:for}, ((name, seq), body...), scope) =
   end
 
 # Modules
+# The forms can only be converted when the module already exists, as they depend on
+# the bindings of the module and, e.g., on the macros defined by the previous forms.
 tojulia(::Val{:module}, (name, forms...), scope) =
-  let jname = tojulia_var(name, scope),
-      scope = new_module_scope(jname),
-      tojulia_forms = reduce(vcat, [tojulia_toplevel(form, scope).args for form in forms])
+  let wrapper = GlobalRef(@__MODULE__, Symbol("@tojulia_toplevel_wrapper")),
+      loc = current_loc[],
+      toplevel_form(form) =
+        let loc = something(sourced_loc(form), loc)
+          (loc, Expr(:macrocall, wrapper, loc, form))
+        end
     Expr(:module,
          true, 
-         jname,
-         Expr(:block, :(JiL_scope = $(QuoteNode(scope))), tojulia_forms...))
+         tojulia_var(name, scope),
+         # JiL might not be a direct dependency of the active project.
+         Expr(:block, loc, :(const JiL = $(@__MODULE__)), :(using .JiL),
+              Iterators.flatmap(toplevel_form, forms)...))
   end
 
-tojulia(::Val{:using}, (form, ), scope) =
-  #=
-  When a module is used, we need to extract the JiL scope to identify all used macros.
-  =#
-  let jmodname = tojulia_module_path(form, scope),
-      mod = get_module_from_path(form)
-    if isdefined(mod, :JiL_scope)
-      let used_scope = getglobal(mod, :JiL_scope)
-        for exp in used_scope.exports
-          add_binding!(exp, get_binding(exp, used_scope), scope)
-        end
-      end
-    end
-    Expr(:using, jmodname)
-  end
-
-get_module_from_path(path::Symbol, top=Main) =
-  get_module_from_path(String(path), top)
-
-get_module_from_path(path, top) =
-  let (first, rest...) = split(path, '.', limit=2)
-    first == "" ? # e.g., .Foo
-      get_module_from_path(rest[1], parentmodule(top)) :
-      let mod_id = Symbol(first)
-        mod_id in names(top, imported=true) ?
-          let mod = getfield(top, mod_id)
-            rest == [] ? mod : get_module_from_path(rest[1], mod)
-          end :
-          error("Unknown module $(path)")
-      end
-  end
+# The macros of the used modules are found by find_macro.
+tojulia(::Val{:using}, names, scope) =
+  Expr(:using, [tojulia_module_path(name, scope) for name in names]...)
 
 tojulia_module_path(sym, scope) =
   let token = String(sym),
@@ -962,13 +1008,7 @@ tojulia_module_path(sym, scope) =
   end
 
 tojulia(::Val{:export}, names, scope) =
-  let names = names #=[let init = get_binding(name, scope)
-                 init isa JiLMacro ?
-                 init.name : name
-               end for name in names]=#
-    append!(scope.exports, names)
-    Expr(:export, [tojulia_var(name, scope) for name in names]...)
-  end
+  Expr(:export, [tojulia_var(name, scope) for name in names]...)
 
 #=
 To help the generation of Julia code, we're going to provide
