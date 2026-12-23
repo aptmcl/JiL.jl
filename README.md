@@ -462,6 +462,30 @@ julia> (symbol-macrolet ((x 'foo))
 (foo bar)
 ```
 
+## Internal definitions
+
+A definition inside the body of a function, `let`, `for`, etc, creates a variable (or
+function, or macro) that only exists in that body, even when there is another with the
+same name outside. To change an existing variable, use `set!`:
+
+```scheme
+julia> (def total 100)
+100
+
+julia> (define (sum-all numbers)
+         (define total 0)
+         (for (n numbers)
+           (set! total (+ total n)))
+         total)
+sum-all (generic function with 1 method)
+
+julia> (list (sum-all '(1 2 3)) total)
+(6 100)
+```
+
+With `set!`, the variable must already exist, either as a local variable or as a global
+variable of the module, defined in JiL or in Julia.
+
 ## Modules and packages
 
 JiL code can be used in any module or package. The macros defined in JiL (e.g.,

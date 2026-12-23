@@ -1348,6 +1348,163 @@ end
     end
   end
 end
+
+@testset "Internal definitions" begin
+  # Each case has a global with the same name, which must be preserved
+  let id_x_after(text) = eval_jil("(def id-x 100) (list $text id-x)")
+    @testset "$text" for (text, value) in [
+        # set! changes the variable of the internal definition
+        "((lambda (xs) (define id-x 0) (for (x xs) (set! id-x (+ id-x x))) id-x) '(1 2 3))" => 6,
+        "(let () (def id-x 0) (set! id-x 1) id-x)" => 1,
+        "(let () (define-values (id-x y) (values 1 2)) (set! id-x 5) (+ id-x y))" => 7,
+        "(let ((c true)) (if c (define id-x 3) (define id-x 4)) (set! id-x (+ id-x 1)) id-x)" => 4,
+        "(let ((c true)) (when c (define id-x 3)) (set! id-x 5) id-x)" => 5,
+        "(let ((c true)) (cond (c (define id-x 3)) (else 1)) (set! id-x 5) id-x)" => 5,
+        "(let () (id-define id-x 3) (set! id-x 5) id-x)" => 5,
+        "(let () (macrolet ((m () '(define id-x 3))) (m)) (set! id-x 5) id-x)" => 5,
+        # even when the definition is after the function that contains the set!
+        "(let () (define (inc) (set! id-x (+ id-x 1))) (define id-x 0) (inc) (inc) id-x)" => 2,
+        "(let () (define (inc) (set! id-x (+ id-x 1))) (begin (define id-x 0) (inc)) id-x)" => 1,
+        # or is only made in some cases
+        "(let ((c true)) (set! id-x 1) (if c (define id-x (+ id-x 1)) 0) id-x)" => 2,
+        "(let ((c true)) (set! id-x 1) (when c (define id-x 2)) id-x)" => 2,
+        "(let ((c 1)) (set! id-x 1) (cond ((== c 1) (define id-x 2)) (else 0)) id-x)" => 2,
+        "((lambda (c) (define id-x (begin (set! id-x 1) (+ id-x c)))) 2)" => 3,
+        "(let () (try (define id-x (begin (set! id-x 1) (+ id-x 1))) e e))" => 2,
+        # An internal definition does not change the variables around it
+        "(let ((id-x 1)) (let () (def id-x 2) id-x) id-x)" => 1,
+        "(let ((id-x 1)) (let ((y 2)) (define id-x y) (set! id-x 3)) id-x)" => 1,
+        "(let ((id-x 1)) (def (f v) (begin (def id-x v) id-x)) (f 5) id-x)" => 1,
+        "(let ((id-x 1)) (let loop ((i 0)) (define id-x i) (if (< i 3) (loop (+ i 1)) id-x)) id-x)" => 1,
+        "(let ((id-x 1)) (for (i '(1 2)) (define id-x i)) id-x)" => 1,
+        "(let ((id-x 1)) (let () (def (id-x) 2) (id-x)) id-x)" => 1,
+        "(let ((id-x 1)) (try (def id-x 2) e e) id-x)" => 1,
+        "(let loop ((i 0)) (if (== i 0) (begin (define loop 5) loop) (loop 0)))" => 5,
+        "(let ((id-x 1)) (guard (id-x (else (define id-x 3) id-x)) (raise 2)) id-x)" => 1,
+        "(let ((id-x 1)) (do ((i 0 (+ i 1))) ((== i 2) id-x) (define id-x i)))" => 1,
+        "(let ((id-x 1)) (letrec ((f (lambda () id-x))) (define id-x 2) (f)))" => 1,
+        "(let ((id-x 1)) (let* ((y (begin (def id-x 2) id-x))) (def id-x 3) y) id-x)" => 2,
+        "(let ((id-x 1)) (let () (macro id-x () 5) (def id-x 3) id-x) id-x)" => 1,
+        "(let ((id-x 1)) (let () (defgeneric id-x (a)) (defmethod id-x ((a Top)) a) (id-x 3)) id-x)" => 1,
+        "(let () (define id-x 5) (define (f (kw z (begin (define id-x 1) id-x))) (define id-x z) id-x) (f) id-x)" => 5,
+        # but redefines the ones in the same scope, including parameters
+        "(let ((id-x 1)) (def id-x (+ id-x 1)) id-x)" => 2,
+        "(let* ((id-x 1) (y 2)) (def id-x (+ id-x y)) id-x)" => 3,
+        "((lambda (id-x y) (define id-x (+ id-x y)) id-x) 1 2)" => 3,
+        "(let ((id-x 1)) (macrolet ((m () '(define id-x 2))) (m)) id-x)" => 2,
+        "(let () (def (f (:: x Int)) 'int) (def (f (:: x String)) 'string) (f \"a\"))" => Symbol("string"),
+        "((lambda (id-x y) (define-values (id-x y) (values y id-x)) (- id-x y)) 1 2)" => 1,
+        "(let () (define-values (_ id-x) (values 1 2)) id-x)" => 2,
+        # Local variables and globals can be assigned together
+        "(let ((a 1)) (set! (a id-y) (values 3 4)) (+ a id-y))" => 7]
+      eval_jil("(def id-y 0) (defmacro (id-define . args) `(define ,@args))")
+      @test id_x_after(text) == list(value, 100)
+    end
+  end
+  @testset "Macros" begin
+    @test eval_jil("(let () (defmacro (id-m a) `(+ ,a 1)) (id-m 2))") == 3
+    @test eval_jil("(define (id-f) (when true (defmacro (id-m2) '(define id-z 1)) (id-m2) (set! id-z 2) id-z)) (id-f)") == 2
+    # Definitions inside macrolet and symbol-macrolet belong to the scope around them
+    @test eval_jil("(macrolet ((k () 7)) (def id-k1 (k)) (define (id-k2) (+ (k) id-k1))) (list id-k1 (id-k2))") == list(7, 14)
+    @test eval_jil("(symbol-macrolet ((k 7)) (define id-k3 k)) id-k3") == 7
+    @test eval_jil("(begin (symbol-macro id-s 4) (list id-s))") == list(4)
+  end
+  @testset "Location of the errors" begin
+    # The innermost macro call that fails, as in Julia
+    let locations(e) = e isa LoadError ? [e.line, locations(e.error)...] : [],
+        lines(text) = try
+          include_string(Main, text)
+        catch e
+          locations(e)
+        end
+      @test last(lines("(define (id-e)\n  1\n  (when true\n    (when)))")) == 4
+      @test last(lines("(define (id-e)\n  1\n  (when true\n    (set! id-nothing 1)))")) == 3
+    end
+  end
+  @testset "Arguments of Julia macros" begin
+    # Some macros create a scope
+    @test eval_jil("(define (id-j1) (define v 10) (fetch (@async (begin (define v 1) (set! v 2)))) v) (id-j1)") == 10
+    @test eval_jil("(def id-j2 0)
+                    (define (id-j3) (@sync (define id-j2 5)) (@sync (set! id-j2 7)))
+                    (id-j3)
+                    id-j2") == 7
+    # while others do not
+    @test eval_jil("(define (id-j4) (@inbounds (begin (define v 3))) (set! v (+ v 1)) v) (id-j4)") == 4
+    # and there are the ones that go to the module
+    @test eval_jil("(define (id-j5) (@eval (begin (define (id-j6) 5) (define id-j7 6)))) (id-j5) (list (id-j6) id-j7)") == list(5, 6)
+    @test eval_jil("(let () (@inbounds (global (def id-j8 1))) 2) id-j8") == 1
+  end
+  @testset "Arguments of @eval" begin
+    let mod = Core.eval(Main, :(module EvalsJiL
+                                  using JiL
+                                  module Other; export y; x = 1; end
+                                  using .Other
+                                  x = 10
+                                end)),
+        eval_in_mod(text) = include_string(mod, text)
+      # The assignments and the definitions are done in the module of the @eval
+      @test eval_in_mod("(@eval Other (set! x 5)) (list x (. Other x))") == list(10, 5)
+      @test eval_in_mod("(define (f) (@eval Other (set! x 6))) (f) (list x (. Other x))") == list(10, 6)
+      @test eval_in_mod("(@eval Other (def (g v) (set! x v))) ((. Other g) 7) (list x (. Other x))") == list(10, 7)
+      @test eval_in_mod("(let ((z 1)) (@eval Other (def k (begin (set! x 8) x)))) (list x (. Other x))") == list(10, 8)
+      @test eval_in_mod("(@eval (set! x 11)) (list x (. Other x))") == list(11, 8)
+      @test eval_in_mod("(@eval Other (def y 3)) y") == 3
+      @test eval_in_mod("(@eval (define-values (a b) (values 1 2))) (list a b)") == list(1, 2)
+      @test eval_in_mod("(try (@time (define-values (c d) (values 1 2))) e e) (list c d)") == list(1, 2)
+      @test eval_in_mod("(@eval (global q)) (@isdefined q)") == false
+    end
+  end
+  @testset "Definitions at toplevel" begin
+    @test eval_jil("(begin (define id-t1 0) (set! id-t1 5)) id-t1") == 5
+    @test eval_jil("(try (def id-t2 1) e e) id-t2") == 1
+    @test eval_jil("(try (begin (define (id-t3 x) (* 2 x)) (defconst id-t4 3)) e e) (id-t3 id-t4)") == 6
+    @test eval_jil("(def id-t6 1) (def id-t7 2) (define-values (id-t6 id-t7) (values id-t7 id-t6)) (list id-t6 id-t7)") == list(2, 1)
+    @test eval_jil("(try (begin (defgeneric id-t8 (s)) (defmethod id-t8 ((s Top)) 3)) e e) (id-t8 1)") == 3
+    @test eval_jil("(let () (global (defconst id-t9 4)) id-t9) id-t9") == 4
+    @test eval_jil("(let () (global (defmacro (id-t10 x) `(+ ,x 1))) (id-t10 3))") == 4
+    @test eval_jil("(let () (global (def id-t5 1)) (def id-t5 2) (set! id-t5 (+ id-t5 1))) id-t5") == 3
+  end
+  @testset "Efficiency" begin
+    @test Base.return_types(eval_jil("(define (id-r) (define a 1) (define b (+ a 1)) (* b 10)) id-r")) == [Int]
+    # Nested functions with the same generated name do not capture themselves
+    @test fieldtypes(typeof(eval_jil("(when true (lambda (x) (when true (lambda (y) (+ x y)))))"))) == ()
+  end
+end
+
+@testset "Assignment as an expression" begin
+  for (text, value) in [
+      "(let ((r (set! X 2))) (list r X))" => list(2, 2),
+      "(let ((a 1) (r (set! X 2))) (list a r X))" => list(1, 2, 2),
+      "(values (set! X 2) X)" => (2, 2),
+      "(tuple (set! X 2) X)" => (2, 2),
+      "(vect (set! X 2) X)" => [2, 2],
+      "(case (set! X 2) ((2) 'two) (else X))" => :two,
+      "(let-values (((a b) (values (set! X 2) 3))) (list a b X))" => list(2, 3, 2),
+      "(do ((i 0 (+ i 1)) (s 0 (set! X (+ X 1)))) ((== i 2) (list s X)))" => list(3, 3)]
+    @test eval_jil("(def as-g 1) " * replace(text, "X" => "as-g")) == value
+    @test eval_jil("(let ((as-l 1)) $(replace(text, "X" => "as-l")))") == value
+  end
+end
+
+@testset "Assignment of variables from Julia" begin
+  let mod = Core.eval(Main, :(module AssignsJulia
+                                using JiL
+                                x = 1
+                                global y::Int
+                                module Other; export z, w; z = 1; w = 1; end
+                                using .Other: z
+                                using .Other
+                              end))
+    @test include_string(mod, "(set! x 2)\n(def (set-x! v) (set! x v))\n(set-x! (+ x 1))\nx") == 3
+    @test include_string(mod, "(set! y 2)\ny") == 2
+    # The variables of other modules cannot be assigned, just like in Julia
+    @test_throws Exception include_string(mod, "(set! z 2)")
+    @test occursin("Unbound variable w", sprint(showerror, error_of(() -> include_string(mod, "(set! w 2)"))))
+    @test occursin("Unbound variable nothing-here",
+                   sprint(showerror, error_of(() -> include_string(mod, "(set! nothing-here 2)"))))
+    @test (mod.Other.z, mod.Other.w) == (1, 1)
+  end
+end
 #=
 (define range
 (case-lambda

@@ -31,7 +31,7 @@ Maybe we can map the generic function stuff to Julia's multiple dispatch, but I'
     `(@defclass ,name (vect ,@supers) (vect ,@slots))))
 
 (macro defgeneric (name params)
-  `(@defgeneric (,name ,@params)))
+  `(def ,name ((. JiL new_generic) ',name)))
 
 (macro defmethod (name params form)
   (let ((params (map (lambda (p) 
