@@ -143,12 +143,15 @@ julia_jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno,
           offset += 1
         end
       else
-        let next_offset = findnext(r"\r?\n\("s, text, offset + 1),
-            (ast, new_offset) = isnothing(next_offset) ? 
+        # The Julia chunk ends right before the next line-initial parenthesis,
+        # so that it includes the entire line terminator, be it LF or CRLF.
+        let next_lisp = findnext("\n(", text, offset + 1),
+            (ast, new_offset) = isnothing(next_lisp) ? 
                                   julia_parser(text, filename, lineno, offset, options) :
-                                  julia_parser(SubString(text, 1, first(next_offset)), filename, lineno, offset, options)
+                                  julia_parser(SubString(text, 1, first(next_lisp)), filename, lineno, offset, options)
           if ast isa Expr && ast.head === :toplevel
-            (append!(forms, ast.args); offset = new_offset + 1)
+            # new_offset is already a 0-based boundary, just like offset.
+            (append!(forms, ast.args); offset = new_offset)
           else
             return (ast, new_offset)
           end

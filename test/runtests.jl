@@ -717,6 +717,19 @@ end
   end
 end
 
+@testset "Mixed Julia and JiL forms" begin
+  # With LF line endings, the parenthesis that starts a Lisp form was
+  # skipped whenever that form followed Julia code.
+  for eol in ["\n", "\r\n"], gap in [eol, eol * eol], ending in ["", eol]
+    let text = join(["mjf_x = 1", "(+ 1 2)", "mjf_y = 2", "(+ 3 4)"], gap) * ending,
+        (ast, _) = JiL.lang_parse(text, "none", 1, 0, :all),
+        forms = filter(x -> !(x isa LineNumberNode), ast.args)
+      @test [f.head for f in forms] == [:(=), :macrocall, :(=), :macrocall]
+    end
+    @test include_string(Main, "mjf_twice(x) = 2x$(gap)(mjf_twice 21)$(ending)") == 42
+  end
+end
+
 @testset "Backtrace scrubbing" begin
   let StackFrame = Base.StackTraces.StackFrame,
       jilframe = StackFrame(:head, Symbol(joinpath(JiL.jil_src_dir, "List.jl")), 69),
