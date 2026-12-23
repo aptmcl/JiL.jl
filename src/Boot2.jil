@@ -21,13 +21,13 @@
                  (eq? (cadr clause) '=>))
           (let ((value (gensym)))
             `(let ((,value ,(car clause)))
-               (if (! (== ,value false)) ;;To avoid Julia's TypeError: non-boolean used in boolean context
+               (if (! (=== ,value false)) ;;Not ==, because (== 0 false). Avoids Julia's TypeError: non-boolean used in boolean context
                  (,(caddr clause) ,value)
                  (cond ,@rest))))
           (if (null? (cdr clause))
             (let ((value (gensym)))
               `(let ((,value ,(car clause)))
-                 (if (! (== ,value false)) ;;To avoid Julia's TypeError: non-boolean used in boolean context
+                 (if (! (=== ,value false)) ;;Same as above
                    ,value
                    (cond ,@rest))))
             `(if ,(car clause)
@@ -38,12 +38,13 @@
   (let ((val (gensym)))
     `(let ((,val ,key))
        (cond ,@(map (lambda (clause)
-                      (if (eq? (car clause) 'else)
-                        (if (eq? (cadr clause) '=>)
-                          `(else (,(caddr clause) ,val))
-                          clause)
-                        `((or ,@(map (lambda (k) `(eqv? ,val ',k)) (car clause)))
-                          ,@(cdr clause))))
+                      (let ((body (if (and (pair? (cdr clause)) (eq? (cadr clause) '=>)) ;; (datums => function)
+                                    `((,(caddr clause) ,val))
+                                    (cdr clause))))
+                        (if (eq? (car clause) 'else)
+                          `(else ,@body)
+                          `((or ,@(map (lambda (k) `(eqv? ,val ',k)) (car clause)))
+                            ,@body))))
                     clauses)))))
 
 (macro when (test . body)
@@ -175,11 +176,18 @@
 
 (export equal?)
 (def (equal? x y)
-  (cond ((eqv? x y))
+  ;; Containers must be compared element by element: eqv? ignores exactness inside them
+  (cond ((eq? x y))
         ((and (pair? x) (pair? y))
          (and (equal? (car x) (car y))
               (equal? (cdr x) (cdr y))))
-        (else false)))
+        ;; The types might differ, e.g., String and SubString, or Vector{Int} and Vector{Any}
+        ((and (string? x) (string? y))
+         (== x y))
+        ((and (vector? x) (vector? y))
+         (and (== (length x) (length y))
+              (all (lambda (xy) (equal? (first xy) (last xy))) (zip x y))))
+        (else (eqv? x y))))
 
 ;;;; case-lambda       
 ;;(macro (case-lambda . choices)
@@ -239,12 +247,16 @@
 
 (export guard raise)
 
-(macro guard (var&cond-clauses body)
+(macro guard (var&cond-clauses . body)
   (let ((var (car var&cond-clauses))
         (cond-clauses (cdr var&cond-clauses)))
-    `(try ,body
+    `(try (begin ,@body)
           ,var
-          (cond ,@cond-clauses))))
+          (cond ,@cond-clauses
+                ;; An exception that no clause handles must not be lost
+                ,@(if (any (lambda (clause) (eq? (car clause) 'else)) cond-clauses)
+                    '()
+                    '((else (rethrow))))))))
 
 (def (raise e) (throw e))
 

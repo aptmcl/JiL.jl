@@ -78,6 +78,28 @@ new_local_scope(names, inits, parent) =
 top_scope(s::ModuleScope) = s
 top_scope(s::LocalScope) = top_scope(s.parent)
 
+#=
+The scope of code that is not at toplevel but whose definitions go to the module:
+the form of a global in a local scope and the body of a try at toplevel.
+=#
+struct GlobalScope{S<:Scope} <: Scope
+  parent::S
+end
+
+Base.show(io::IO, s::GlobalScope) = show(io, s.parent)
+
+top_scope(s::GlobalScope) = top_scope(s.parent)
+
+# In (global (def v init)), only v is global, not the definitions in init.
+value_scope(s::Scope) = s
+value_scope(s::GlobalScope{LocalScope}) = s.parent
+
+global_form_scope(s::Scope) = s
+global_form_scope(s::LocalScope) = GlobalScope(s)
+
+try_body_scope(s::Scope) = s
+try_body_scope(s::ModuleScope) = GlobalScope(s)
+
 lift!(form, scope) = 
   let scope = top_scope(scope)
     #println("Injecting $form in $scope")
@@ -115,6 +137,11 @@ islocal(name, scope::ModuleScope) =
 
 islocal(name, scope::LocalScope) =
   haskey(scope.defs, name) ? true : islocal(name, scope.parent)
+
+add_binding!(name, init, scope::GlobalScope) =
+  add_binding!(name, init, top_scope(scope))
+get_binding(name, scope::GlobalScope) = get_binding(name, scope.parent)
+islocal(name, scope::GlobalScope) = islocal(name, scope.parent)
 
 # For tuple assignment
 islocal(names::Expr, scope::LocalScope) = all(v -> islocal(v, scope), names.args)
@@ -234,15 +261,55 @@ tojulia_body(forms, scope) =
 # Top-level forms need to be treated specially, as they need to include 
 # all lifted forms during the conversion (mainly local macros that need to be at toplevel).
 tojulia_toplevel(form, scope::Scope) =
-  let ast = tojulia(form, scope),
-      topscope = top_scope(scope),
-      res = maybe_wrap_toplevel([topscope.lifted_forms..., ast])
-    empty!(topscope.lifted_forms)
-    res
+  let ast = tojulia(form, scope)
+    maybe_wrap_toplevel([take_lifted!(scope)..., ast])
   end
 
 tojulia_toplevel(form, mod::Module) =
   tojulia_toplevel(form, find_or_create_JiL_scope(mod))
+
+take_lifted!(scope) =
+  let lifted_forms = top_scope(scope).lifted_forms,
+      forms = copy(lifted_forms)
+    empty!(lifted_forms)
+    forms
+  end
+
+#=
+The result of a macro call in a local scope is not at toplevel, so it cannot
+include the definitions of the local macros that were lifted. As these are only
+needed for the remaining macro expansion, they are immediately defined and the
+expansion is finished in the latest world, the first one where they exist.
+=#
+tojulia_expansion(form, scope::ModuleScope, mod) =
+  tojulia_toplevel(form, scope)
+
+tojulia_expansion(form, scope::Scope, mod) =
+  let ast = tojulia(form, scope),
+      macro_defs = take_lifted!(scope)
+    foreach(macro_def -> Core.eval(mod, macro_def), macro_defs)
+    isempty(macro_defs) ? ast : Base.invokelatest(macroexpand, mod, ast)
+  end
+
+# Syntax checking
+
+syntax_error(msg) =
+  error("$msg, at $(current_loc[].file):$(current_loc[].line)")
+
+checked_args(op, args, n) =
+  length(args) == n ?
+    args :
+    syntax_error("$op requires $n arguments but got $(length(args))")
+
+# The single form that is equivalent to a non-empty sequence of forms
+body_form(op, forms) =
+  let forms = collect(forms)
+    isempty(forms) ?
+      syntax_error("$op requires a body") :
+      length(forms) == 1 ?
+        forms[1] :
+        list(:begin, forms...)
+  end
 
 
 # If we don't know the module, we assume that it is the JiL_scope
@@ -376,6 +443,11 @@ tojulia(::Val{:tuple}, args, scope) =
 # Parameters
 # Given that parameters might refer to the previous ones, this needs to incrementally extend the scope
 
+# The parameters and the body of a function, in a scope of their own, so that all
+# definitions there are local, even when there are no parameters.
+function_parameters(parameters, body, scope) =
+  tojulia_parameters(parameters, body, new_local_scope([], [], scope))
+
 # To handle (lambda foo (cons 1 foo)) and (lambda (foo . bar) (cons foo bar))  
 tojulia_parameters(name::Symbol, body, scope) =
   let (param, body, scope) = tojulia_parameter(Val(:(...)), (name, ), body, scope)
@@ -383,7 +455,7 @@ tojulia_parameters(name::Symbol, body, scope) =
   end
 
 tojulia_parameters(parameters::Pair, body, scope) =
-  let (param, body, scope) = tojulia_parameter(parameters.car, body, scope),
+  let (param, body, scope) = tojulia_parameter(unsourced(parameters.car), body, scope),
       (params, body, scope) = tojulia_parameters(parameters.cdr, body, scope)
     ([param, params...], body, scope)
   end
@@ -438,11 +510,11 @@ tojulia(::Val{:var"&key"}, expr, body, scope) =
 tojulia_parameter(::Val{:(::)}, (name, type), body, scope) =
   Expr(:(::), tojulia(name, scope), tojulia(type, scope)),
   body,
-  scope
+  new_local_scope([name], [missing], scope)
 
 # Anonymous functions
-tojulia(::Val{:λ}, (params, body), scope) = 
-  tojulia(Val{:lambda}(), (params, body), scope)
+tojulia(::Val{:λ}, args, scope) = 
+  tojulia(Val{:lambda}(), args, scope)
 
 #=
 Anonymous functions are lowered to named closures in a let scope of their
@@ -450,8 +522,8 @@ own, so that stack frames show, e.g., sign/lambda:23 instead of #12#13.
 The fresh let scope keeps same-named lambdas (same context and line) from
 merging into one local function with several methods.
 =#
-tojulia(::Val{:lambda}, (parameters, body), scope) =
-  let (params, body, scope) = tojulia_parameters(parameters, body, scope),
+tojulia(::Val{:lambda}, (parameters, body...), scope) =
+  let (params, body, scope) = function_parameters(parameters, body_form(:lambda, body), scope),
       fname = lambda_name()
     Expr(:let, Expr(:block),
          Expr(:block,
@@ -481,14 +553,14 @@ tojulia(::Val{:def}, (sig, inits...), scope) =
       inits = collect(inits),
       init = length(inits) == 1 ? inits[1] : error("Incorrect number of arguments to def")
     if is_identifier(sig)
-      let val = tojulia(init, scope)
+      let val = tojulia(init, value_scope(scope))
         add_binding!(sig, val, scope)
         :($(tojulia_var(sig, scope)) = $val)
       end
     elseif sig isa Cons
       if sig.head isa Symbol # A named function definition
         let (name, parameters, body) = (sig.head, sig.tail, init),
-            (params, body, body_scope) = tojulia_parameters(sig.tail, body, scope)
+            (params, body, body_scope) = function_parameters(sig.tail, body, scope)
           add_binding!(name, JiLFunction(params, body, scope), scope)
           tojulia_method(name, params, body, body_scope, scope)
         end
@@ -498,7 +570,7 @@ tojulia(::Val{:def}, (sig, inits...), scope) =
     elseif sig isa Pair # Special-casing pairs is painful
       if sig.car isa Symbol # A named function definition
         let (name, parameters, body) = (sig.car, list(:(...), sig.cdr), init),
-            (params, body, body_scope) = tojulia_parameters(sig.cdr, body, scope)
+            (params, body, body_scope) = function_parameters(sig.cdr, body, scope)
           add_binding!(name, JiLFunction(params, body, scope), scope)
           tojulia_method(name, params, body, body_scope, scope)
         end
@@ -513,18 +585,20 @@ tojulia(::Val{:def}, (sig, inits...), scope) =
 tojulia(::Val{:defconst}, expr, scope) =
   Expr(:const, tojulia(Val(:def), expr, scope))
 
-tojulia(::Val{:var"module-def"}, (mod, sig, body), scope) =
+tojulia(::Val{:var"module-def"}, (mod, sig, body...), scope) =
   let (name, parameters) = (sig.head, sig.tail),
-      (params, body, body_scope) = tojulia_parameters(sig.tail, body, scope)
+      (params, body, body_scope) = function_parameters(sig.tail, body_form(:var"module-def", body), scope)
     :($(tojulia(mod, scope)).$(tojulia_var(name, scope))($(params...),) = $(tojulia(body, body_scope)))
   end
 
 # Conditional expressions. The located blocks let errors inside a branch
 # be attributed to the branch rather than to the whole conditional.
-tojulia(::Val{:if}, (cond, conseq, altern), scope) =
-  Expr(:if, tojulia(cond, scope),
-       Expr(:block, loc_or_current(conseq), tojulia(conseq, scope)),
-       Expr(:block, loc_or_current(altern), tojulia(altern, scope)))
+tojulia(::Val{:if}, args, scope) =
+  let (cond, conseq, altern) = checked_args(:if, args, 3)
+    Expr(:if, tojulia(cond, scope),
+         Expr(:block, loc_or_current(conseq), tojulia(conseq, scope)),
+         Expr(:block, loc_or_current(altern), tojulia(altern, scope)))
+  end
 
 # Abstract types
 tojulia(::Val{:type}, (name, supers...), scope) =
@@ -594,14 +668,14 @@ find_or_create_JiL_scope(mod) = begin #print("Finding jil scope in $mod ")
     end
     end
 
-tojulia(::Val{:macro}, (name, params, body), scope) =
+tojulia(::Val{:macro}, (name, params, body...), scope) =
   let jname = tojulia_var(name, scope),
       uniquejname = Symbol(jname, gensym()),
       macroname = Symbol("@", uniquejname),
-      (juparams, body, body_scope) = tojulia_parameters(params, body, scope),
+      (juparams, body, body_scope) = function_parameters(params, body_form(:macro, body), scope),
 #      mbody = :($tojulia_toplevel($(tojulia(body, scope)), __module__)),
 #      newmacro = :(macro $(uniquejname)($(juparams...))
-      mbody = :($with_loc(() -> $tojulia_toplevel($(tojulia(body, body_scope)), __scope__), __source__)),
+      mbody = :($with_loc(() -> $tojulia_expansion($(tojulia(body, body_scope)), __scope__, __module__), __source__)),
       newmacro = :(macro $(uniquejname)(__scope__, $(juparams...))
          esc($mbody)
       end)
@@ -609,7 +683,7 @@ tojulia(::Val{:macro}, (name, params, body), scope) =
     add_binding!(name, JiLMacro(macroname, scope, params, body), scope)
     #println("Lifting $newmacro to scope $scope")
     lift!(newmacro, scope)
-    if scope isa ModuleScope
+    if scope isa Union{ModuleScope, GlobalScope{ModuleScope}}
       lift!(:($jname = $macroname), scope)  # original name, to be used for exports
     end
     :nothing
@@ -711,7 +785,7 @@ tojulia(::Val{:var"symbol-macro"}, (name, body), scope) =
       uniquejname = Symbol(jname, gensym()),
       macroname = Symbol("@", uniquejname),
       newmacro = :(macro $(uniquejname)(__scope__)
-         esc($with_loc(() -> $tojulia_toplevel($(tojulia(list(:quote, body), scope)), __scope__), __source__))
+         esc($with_loc(() -> $tojulia_expansion($(tojulia(list(:quote, body), scope)), __scope__, __module__), __source__))
       end)
     #debug_lisp_to_julia && println(" => ", newmacro)
     add_binding!(name, JiLSymbolMacro(macroname, scope, body), scope)
@@ -735,7 +809,18 @@ tojulia(::Val{:var"symbol-macrolet"}, (binds, body...), scope) =
 
 # Globals
 tojulia(::Val{:global}, (form, ), scope) = 
-  :(global $(tojulia(form, scope)))
+  let ast = tojulia(form, global_form_scope(scope)),
+      name = global_name(ast),
+      topscope = top_scope(scope)
+    # A mere declaration must not replace, e.g., an existing macro.
+    name isa Symbol && (ast isa Expr || isnothing(get_binding(name, topscope))) &&
+      add_binding!(name, missing, topscope)
+    :(global $ast)
+  end
+
+global_name(ast) = ast
+global_name(ast::Expr) =
+  ast.head in (:(=), :call, :(::), :const) ? global_name(ast.args[1]) : nothing
 
 # Blocks
 tojulia(::Val{:begin}, forms, scope) =
@@ -743,8 +828,9 @@ tojulia(::Val{:begin}, forms, scope) =
 
 # assignment
 # HACK This needs to check if the binding is global!!!!
-tojulia(::Val{:set!}, (var, expr), scope) =
-  let var = tojulia_var(var, scope), # This handles tuples
+tojulia(::Val{:set!}, args, scope) =
+  let (var, expr) = checked_args(:set!, args, 2),
+      var = tojulia_var(var, scope), # This handles tuples
       init = tojulia(expr, scope)
     islocal(var, scope) ?
      :($var = $init) :
@@ -774,12 +860,15 @@ tojulia(::Val{:namedlet}, (name, binds, body...), scope) =
       names = [tojulia_var(head(bind), scope) for bind in binds],
       inits = [tojulia(head(tail(bind)), scope) for bind in binds],
       scope = new_local_scope([name, names...], [missing, inits...], scope)
-    :(let $name = missing
-        $name($(names...), ) = begin
-          $(tojulia_body(body, scope)...)
-        end
-        $name($(inits...),)
-      end)
+    # The inits are outside of the scope of the name, hence the outer call.
+    Expr(:call,
+         :(let $name = missing
+             $name($(names...), ) = begin
+               $(tojulia_body(body, scope)...)
+             end
+             $name
+           end),
+         inits...)
   end
 
 tojulia(::Val{:var"let*"}, (binds, body...), scope) =
@@ -816,11 +905,11 @@ tojulia(::Val{:or}, exprs, scope) =
 
 # Iteration
 
-tojulia(::Val{:for}, ((name, seq), body), scope) =
+tojulia(::Val{:for}, ((name, seq), body...), scope) =
   let jname = tojulia_var(name, scope),
       jseq = tojulia(seq, scope),
       body_scope = new_local_scope([jname], [missing], scope)
-    :(for $jname in $jseq; $(tojulia(body, body_scope)) end)
+    :(for $jname in $jseq; $(tojulia(body_form(:for, body), body_scope)) end)
   end
 
 # Modules
@@ -893,9 +982,11 @@ tojulia(::Val{:julia}, (str,), scope) =
 Scheme's try-catch:
 =#
 
-tojulia(::Val{:try}, (expr, var, catch_expr), scope) =
-  Expr(:try, 
-       tojulia(expr, scope),
-       tojulia_var(var, scope),
-       Expr(:block, # Yes, the block is needed.
-            tojulia(catch_expr, new_local_scope([var], [missing], scope))))
+tojulia(::Val{:try}, args, scope) =
+  let (expr, var, catch_expr) = checked_args(:try, args, 3)
+    Expr(:try, 
+         tojulia(expr, try_body_scope(scope)),
+         tojulia_var(var, scope),
+         Expr(:block, # Yes, the block is needed.
+              tojulia(catch_expr, new_local_scope([var], [missing], scope))))
+  end

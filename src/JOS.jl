@@ -234,7 +234,21 @@ These are the convenient syntax we expose to the base-level user.
 =#
 new_class(name, direct_superclasses, direct_slots) = new(Class, direct_superclasses=direct_superclasses, direct_slots=direct_slots, name=name)
 new_generic(name) = new(GenericFunction, name=name)
-new_method(specializers, procedure) = new(MultiMethod, specializers=specializers, procedure=procedure)
+new_method(specializers, procedure) =
+  new(MultiMethod, specializers=pad_specializers(specializers, procedure), procedure=procedure)
+
+# Just like in @defmethod, parameters without a specializer accept anything.
+# Optional and variadic parameters are left without specializers.
+pad_specializers(specializers, procedure) =
+  let ms = methods(procedure)
+    length(ms) == 1 && !only(ms).isva ?
+      # nargs also counts the function itself and call_next_method
+      pad_with_top(specializers, only(ms).nargs - 2) :
+      [specializers...]
+  end
+
+pad_with_top(specializers, n) =
+  [specializers..., fill(Top, max(0, n - length(specializers)))...]
 
 #=
 The initialization protocol
@@ -319,7 +333,8 @@ macro defmethod(role, form)
   let name = form.args[1].args[1],
       params = form.args[1].args[2:end],
       paramnames = [p isa Symbol ? p : p.args[1] for p in params],
-      paramtypes = [p.args[2] for p in params if !(p isa Symbol)],
+      # One specializer per parameter, so that each one is matched with its argument
+      paramtypes = [p isa Symbol ? GlobalRef(@__MODULE__, :Top) : p.args[2] for p in params],
       body = form.args[2],
       role = Dict(:before=>:MethodRoleIsBefore,
                   :primary=>:MethodRoleIsPrimary,
@@ -340,8 +355,11 @@ end
                  method_procedure(generic_methods(generic)[end])(false, args...) : 
                  compute_apply_methods(generic)(compute_methods(generic)(args), args)
 
+# The number of arguments also matters, hence the test with a dummy call_next_method.
 @defmethod compute_methods(generic::GenericFunction) =
-    (args)->let applicable = filter(method->all(((a, s),)->is_instance_of(a, s), zip(args, method_specializers(method))),
+    (args)->let applicable = filter(method->length(method_specializers(method)) <= length(args) &&
+                                            applicable(method_procedure(method), () -> nothing, args...) &&
+                                            all(((a, s),)->is_instance_of(a, s), zip(args, method_specializers(method))),
                                     generic_methods(generic)),
                 is_more_specific = compute_is_method_more_specific(generic)
               isempty(applicable) ?
@@ -364,7 +382,13 @@ end
                               ismore_specific(c1, c2, arg)
                           end
                         end
-                    loop(method_specializers(m1), method_specializers(m2), args)
+                    let (s1, s2) = (method_specializers(m1), method_specializers(m2)),
+                        (p1, p2) = (pad_with_top(s1, length(s2)), pad_with_top(s2, length(s1)))
+                      # Otherwise equal, the method with more specializers is more specific.
+                      p1 == p2 && length(s1) != length(s2) ?
+                        length(s1) > length(s2) :
+                        loop(p1, p2, args)
+                    end
                   end
 
 
@@ -445,8 +469,29 @@ end
   end
 
 
+#=
+C3 linearization: repeatedly take the first class that does not have to come
+after another one. Thus, a class precedes its superclasses and the order of the
+superclasses in each class definition is preserved in all of its subclasses.
+=#
+c3_merge(class, cpls) =
+  let cpls = filter(!isempty, cpls),
+      i = findfirst(cpl -> !any(other -> cpl[1] in other[2:end], cpls), cpls)
+    isempty(cpls) ?
+      [] :
+      isnothing(i) ?
+        error("The superclasses of $(class_name(class)) have inconsistent precedences.") :
+        let next = cpls[i][1]
+          [next, c3_merge(class, [cpl[1] === next ? cpl[2:end] : cpl for cpl in cpls])...]
+        end
+  end
+
+# Object and Top are always the last ones, even if the superclasses omit them.
 @defmethod compute_cpl(class::Class) =
-  breath_first_cpl(class)
+  let supers = class_direct_superclasses(class),
+      specific(classes) = filter(c -> !(c === Object || c === Top), classes)
+    [class, c3_merge(class, map(specific, [map(class_cpl, supers)..., unique(supers)]))..., Object, Top]
+  end
 
 @defmethod compute_slots(class::Class) =
   vcat(map(class_direct_slots, class_cpl(class))...)
@@ -494,7 +539,7 @@ macro defclass(name, supers, slots, extra...)
   let maybe_expand_assign(s) =
         s.args[1] isa Expr && s.args[1].head === :(=) ?
           :([$(s.args[1].args[1]), initform=$(s.args[1].args[2]), $(s.args[2:end]...)]) :
-          any(e->e isa Expr && e.head === :(=) && e.args[1] === :init, s.args[2:end]) ?
+          any(e->e isa Expr && e.head === :(=) && e.args[1] === :initform, s.args[2:end]) ?
             s :
             :([$(s.args...), initform=missing]),
       slots = [s isa Expr && s.head === :vect ? s : :([$s]) for s in slots.args], # vectorize isolated slots

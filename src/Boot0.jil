@@ -109,7 +109,7 @@
           (append2 (car lsts) (process (cdr lsts))))))
     (process lsts)))
 (def (eq? a b) (or (=== a b) (and (isa a Nil) (isa b Nil)))) ;; Nil{Symbol} is not === to, e.g., Nil{String}
-(def (eqv? a b) (and (=== (typeof a) (typeof b)) (== a b)))
+(def (eqv? a b) (or (eq? a b) (and (=== (typeof a) (typeof b)) (isequal a b)))) ;; isequal distinguishes 0.0 from -0.0
 (def (not b) (! b))
 (def (empty? c) (isempty c))
 

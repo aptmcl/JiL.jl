@@ -784,6 +784,324 @@ end
     @test JiL.jil_scrub([jilframe]) == [jilframe]
   end
 end
+
+# Evaluates JiL text just like a file that starts with #lang:jil
+eval_jil(text) = include_string(Main, "#lang:jil\n" * text, "none")
+error_of(f) = try f(); nothing catch e; e isa LoadError ? e.error : e end
+
+@testset "Parser hook" begin
+  @testset "Line-initial parentheses inside Julia code" begin
+    for eol in ["\n", "\r\n"]
+      let eval_julia(lines...) = include_string(Main, join(lines, eol), "none")
+        @test eval_julia("hook_s = \"\"\"", "a", "(b)", "\"\"\"", "hook_s") == "a\n(b)\n"
+        @test eval_julia("#=", "(println \"comment\")", "=#", "42") == 42
+        @test eval_julia("max(1,", "(2+3),", "(4)", ")") == 5
+        @test eval_julia("[1,", "(2),", "3]") == [1, 2, 3]
+        @test eval_julia("function hook_f(x)", "(x + 1)", "end", "(hook_f 2)") == 3
+        # The code might be directly followed by a JiL form.
+        @test eval_julia("#=", "(x)", "=#", "(+ 1 1)") == 2
+        @test eval_julia("\"\"\"", "(x)", "\"\"\"", "(+ 1 1)") == 2
+        @test eval_julia("[1,", "(2)]", "(+ 1 1)") == 2
+        for prefix in ["x = 1", "f(x) = x", "\"s\"", "using Test", "x = 1 # c"],
+            comment in ["(x) b", "Usage:$eol(hook_main) runs$(eol)(x)", "#=$eol(x)$eol=#$eol(x)"]
+          @test eval_julia("(def (hook_main) 'called)", prefix, "#=", comment, "=#", "(hook_main)") == :called
+        end
+        # JiL forms are still recognized before and after such code.
+        @test eval_julia("(def hook_a 1)", "hook_b = [", "(2)]", "(+ hook_a (first hook_b))") == 3
+      end
+    end
+  end
+  @testset "Text that ends in a non-ASCII character" begin
+    for text in ["α", "x = π", "α = 1\nβ = α", "a = 1 # ã", "[1,\n(2)] # ã"]
+      @test Base.parse_input_line(text) == JiL.julia_parser(text, "none", 1, 0, :all)[1]
+    end
+    @test include_string(Main, "(def hook_g 2)\nα = hook_g\nβ = α") == 2
+  end
+  @testset "Many line-initial parentheses" begin
+    # These took from seconds to minutes when the time was quadratic.
+    let n = 3000,
+        seconds(text) = @elapsed(@test !JiL.ends_incomplete(JiL.lang_parse(text, "none", 1, 0, :all)[1]))
+      seconds("a = [\n(1, 2)]") # compile
+      @test seconds("a = [\n" * "(1.0, 2.0),\n"^n * "]") < 5
+      @test seconds("module M\n" * "(::T)(x) = x\n"^n * "end") < 5
+      @test seconds("f(x) = begin\n(x)\nend\n"^n) < 5
+    end
+    # Nor can many statements overflow the stack.
+    @test length(JiL.lang_parse("x = 1\n"^50000 * "f(\n(1))\n(g 2)", "none", 1, 0, :all)[1].args) ==
+          2 * 50002
+  end
+  @testset "Incomplete Julia code" begin
+    for text in ["function f()\n(1)", "x = [1,\n(2)", "\"\"\"\n(a)\n"]
+      @test JiL.ends_incomplete(Base.parse_input_line(text))
+    end
+    @test !JiL.ends_incomplete(Base.parse_input_line("function f()\n(1)\nend"))
+    @test error_of(() -> include_string(Main, "hook_c = )\n(+ 1 2)", "none")) isa Base.Meta.ParseError
+  end
+  @testset "Meta.parse means Julia" begin
+    @test Meta.parse("(1, 2)") == Expr(:tuple, 1, 2)
+    @test Meta.parse("(1+2)*3") == :((1+2)*3)
+    @test_throws Base.Meta.ParseError Meta.parse("(f x) y")
+    @test eval_jil("(julia \"(1, 2)\")") == (1, 2)
+  end
+  @testset "Loading a package from source" begin
+    mktempdir() do dir
+      Base.write(joinpath(dir, "JiLNoPrecompile.jl"),
+                 "__precompile__(false)\nmodule JiLNoPrecompile\nx = 1\nend\n")
+      push!(LOAD_PATH, dir)
+      try
+        @test Core.eval(Main, :(import JiLNoPrecompile; JiLNoPrecompile.x)) == 1
+      finally
+        filter!(!=(dir), LOAD_PATH)
+      end
+    end
+  end
+end
+
+@testset "Reader delimiters" begin
+  @test eval_jil("(list 1 2;two three\n 3)") == list(1, 2, 3)
+  @test eval_jil("(let ((x 1)) x;result\n)") == 1
+  # At top level, the comment must not become code either.
+  @test eval_jil("(def delim-x 7)\ndelim-x;(error \"boom\")\n") == 7
+  @test eval_jil("1 2 delim-x(+ 1 1)") == 2
+  @test eval_jil("delim-x") == 7
+  @test eval_jil("'(a`b)") == eval_jil("'(a `b)")
+  @test eval_jil("'(a,b)") == eval_jil("'(a ,b)")
+end
+
+@testset "Compiler" begin
+  @testset "Consing onto macro arguments" begin
+    eval_jil("(macro sum-of (args) (cons '+ args))
+              (macro sum-of-2 (args) `(+ ,@args))")
+    @test eval_jil("(sum-of (1 2 3))") == 6
+    @test eval_jil("(sum-of-2 (1 2 3))") == 6
+  end
+  @testset "Typed parameters are local" begin
+    @test eval_jil("(def typed-g 0)
+                    (def (typed-f (:: typed-g Int)) (begin (set! typed-g (+ typed-g 1)) typed-g))
+                    (list (typed-f 5) typed-g)") == list(6, 0)
+    @test eval_jil("(macro shadowed (x) 99)
+                    (def (call-typed (:: shadowed Function)) (shadowed 1))
+                    (call-typed (lambda (x) (+ x 1)))") == 2
+  end
+  @testset "Local macros in macro expansions" begin
+    @test eval_jil("(def (lm-1 x) (when true (macrolet ((q (z) `(+ ,z 1))) (q x))))
+                    (lm-1 7)") == 8
+    @test eval_jil("(def (lm-2) (when true (macrolet ((q (z) `(+ ,z 1))) (q 3))))
+                    (lm-2)") == 4
+    @test eval_jil("(define (lm-3 x)
+                      (define (inner y) (macrolet ((q (z) `(+ ,z 1))) (q y)))
+                      (inner x))
+                    (lm-3 1)") == 2
+    @test eval_jil("(def lm-k 999)
+                    (let ((lm-k 1)) (when true (macrolet ((q (z) z)) (q lm-k))))") == 1
+    @test eval_jil("(def (lm-4 x) (when true (symbol-macrolet ((y (+ x 1))) y)))
+                    (lm-4 1)") == 2
+    @test eval_jil("(def (lm-5 (kw x (when true (macrolet ((q () 3)) (q))))) x)
+                    (list (lm-5) (lm-5 1))") == list(3, 1)
+    # The expansion tools must also see the local macros.
+    @test eval_jil("(macroexpand (let ((y 1)) (when true (macrolet ((q (z) `(+ ,z 1))) (q y)))))") isa Expr
+    @test occursin("y + 1", string(jil"(let ((y 1)) (when true (macrolet ((q (z) `(+ ,z 1))) (q y))))"))
+  end
+  @testset "Functions without parameters have a local scope" begin
+    @test eval_jil("(def (np-dbl x) (* 2 x))
+                    (def (np-1) (begin (macro np-dbl (x) 42) (np-dbl 1)))
+                    (list (np-dbl 5) (np-1))") == list(10, 42)
+    @test eval_jil("(def (np-2) (begin (def np-v 1) (set! np-v 2) np-v)) (np-2)") == 2
+    @test !isdefined(Main, Symbol("np-v"))
+    @test eval_jil("(def np-counter 0)
+                    (def (np-inc) (set! np-counter (+ np-counter 1)))
+                    (np-inc) (np-inc)
+                    np-counter") == 2
+  end
+  @testset "Globals defined inside functions" begin
+    @test eval_jil("(def (gl-init) (global (def gl-v 1)))
+                    (gl-init)
+                    (def (gl-inc) (set! gl-v (+ gl-v 1)))
+                    (gl-inc)
+                    gl-v") == 2
+    @test eval_jil("(def (gl-set a) (begin (global gl-w) (def gl-w a) gl-w))
+                    (gl-set 5)
+                    (def (gl-change) (set! gl-w 6))
+                    (gl-change)
+                    gl-w") == 6
+    @test eval_jil("(macro gl-m (a) `(+ ,a 100))
+                    (def (gl-use) (begin (global gl-m) 1))
+                    (gl-m 3)") == 103
+    # The definition might come from a macro, such as define.
+    for (i, (start, stop)) in enumerate([("(define (gl-d1) ", ") (gl-d1)"), ("((lambda () ", "))"),
+                                         ("(define (gl-d3 a) ", ") (gl-d3 1)"), ("(let () ", ")")])
+      @test eval_jil("$start(global (define gl-x$i 1))$stop
+                      (define (gl-y$i) (set! gl-x$i (+ gl-x$i 1)))
+                      (gl-y$i)
+                      gl-x$i") == 2
+    end
+    # Definitions in the initial value are still local.
+    @test eval_jil("(def gl-loc 1)
+                    (def (gl-f a) (global (def gl-r (begin (def gl-loc a) (set! gl-loc (+ gl-loc 1)) gl-loc))))
+                    (gl-f 6)
+                    (list gl-loc gl-r)") == list(1, 7)
+  end
+  @testset "Toplevel try" begin
+    @test eval_jil("(def try-v 100)
+                    (guard (e (else 'err)) (def try-v 1) (when true (macrolet ((k () 'try-v)) (k))))") == 1
+    @test eval_jil("(try (def try-w 1) e 0) (set! try-w 2) try-w") == 2
+    @test eval_jil("(try (macro try-m (x) `(+ ,x 1)) e 0) (try-m 3)") == 4
+  end
+  @testset "Bodies with several forms" begin
+    @test eval_jil("(def body-l (vect 0))
+                    ((lambda (x) (push! body-l x) (* x 2)) 5)") == 10
+    @test eval_jil("body-l") == [0, 5]
+    @test eval_jil("(for (i (vect 1 2)) (push! body-l i) (push! body-l (* i 10))) body-l") ==
+          [0, 5, 1, 10, 2, 20]
+    @test eval_jil("(macro two-forms (x) (push! body-l 7) `(+ ,x 1)) (two-forms 1)") == 2
+    @test last(eval_jil("body-l")) == 7
+    for text in ["(if true 1)", "(if true 1 2 3)", "(lambda (x))",
+                 "(set! body-l)", "(set! body-l 1 2)", "(try 1 e 2 3)", "(module-def Base (sin (:: x String)))"]
+      @test occursin("requires", sprint(showerror, error_of(() -> eval_jil(text))))
+    end
+  end
+  @testset "Named let" begin
+    @test eval_jil("(def (nl-step n) (* n 10))
+                    (let nl-step ((n (nl-step 1))) (list 'got n))") == list(:got, 10)
+    @test eval_jil("(let max ((m (max 1 2)) (l '(5 9)))
+                      (if (null? l) m (max (if (> (car l) m) (car l) m) (cdr l))))") == 9
+  end
+  @testset "Compound parameters before a dotted rest" begin
+    eval_jil("(def (dotted a (kw b 2) . rest) (list a b rest))")
+    @test eval_jil("(dotted 1)") == eval_jil("(list 1 2 '())")
+    @test eval_jil("(dotted 1 5 6 7)") == eval_jil("(list 1 5 '(6 7))")
+    @test eval_jil("((lambda ((:: a Int) . rest) (list a rest)) 1 2)") == eval_jil("'(1 (2))")
+  end
+end
+
+@testset "Library" begin
+  @testset "Equivalence" begin
+    for text in ["(equal? '(1 2) (cdr '(a 1 2)))",
+                 "(equal? '() (cdr '(a)))",
+                 "(eqv? '() (cdr '(a)))",
+                 "(pair? (member '(1 2) (list (cdr '(a 1 2)))))",
+                 "(eqv? +nan.0 +nan.0)",
+                 "(eqv? missing missing)",
+                 "(equal? (make-vector 2 7) (vector 7 7))",
+                 "(equal? (vector '(1 2)) (vector (cdr '(a 1 2))))",
+                 "(equal? (vector (list missing)) (vector (list missing)))"]
+      @test eval_jil(text) === true
+    end
+    for text in ["(eqv? 0.0 -0.0)", "(eqv? 2 2.0)", "(equal? 2 2.0)", "(equal? '(1) '(1.0))",
+                 "(equal? '(1 a) '(1.0 a))", "(equal? '(0.0) '(-0.0))",
+                 "(equal? (julia \"Any[1]\") (julia \"Any[1.0]\"))",
+                 "(equal? (vector 1 2) (vector 1))", "(equal? \"a\" 'a)", "(equal? '(1) (vector 1))"]
+      @test eval_jil(text) === false
+    end
+    @test JiL.var"equal?"("abc", SubString("xabc", 2, 4))
+  end
+  @testset "Parameters have identity" begin
+    @test eval_jil("(define param-a (make-parameter 10))
+                    (define param-b (make-parameter 10))
+                    (parameterize ((param-a 2)) (list (param-a) (param-b)))") == list(2, 10)
+    @test eval_jil("(list (param-a) (param-b))") == list(10, 10)
+  end
+  @testset "cond and case" begin
+    @test eval_jil("(cond ((string->number \"0\") => list) (else 'no))") == list(0)
+    @test eval_jil("(cond (0.0) (else 'no))") === 0.0
+    @test eval_jil("(cond (missing) (else 'no))") === missing
+    @test eval_jil("(cond (false) (else 'no))") == :no
+    @test eval_jil("(case 2 ((1 2) => (lambda (x) (list 'got x))) (else 'no))") == list(:got, 2)
+    @test eval_jil("(case 5 ((1 2) 'no) (else => (lambda (x) (list 'got x))))") == list(:got, 5)
+    @test eval_jil("(case 1 ((1 2)) (else 'no))") == true
+    @test eval_jil("(case 5 ((1 2) 'a) ((3)) (else 'no))") == :no
+  end
+  @testset "guard" begin
+    @test error_of(() -> eval_jil("(guard (e ((string? e) 'str)) (sqrt -1.0))")) isa DomainError
+    @test eval_jil("(guard (outer (true (list 'outer outer)))
+                      (guard (inner ((string? inner) inner)) (raise 42)))") == list(:outer, 42)
+    @test eval_jil("(guard (e ((string? e) e)) (raise \"a\"))") == "a"
+    @test eval_jil("(guard (e (else 'handled)) (raise 1))") == :handled
+    @test eval_jil("(guard (e (else 'handled)) 1 2)") == 2
+  end
+end
+
+@testset "Object system" begin
+  @testset "Slot initforms" begin
+    eval_jil("(defclass InitPoint () ((x :initform 1 :reader get-ix) (y :initform 2) z (w :initform 4)))
+              (def init-point (new InitPoint))")
+    @test [eval_jil("(slot_ref init-point '$s)") for s in ["x", "y", "w"]] == [1, 2, 4]
+    @test eval_jil("(slot_ref init-point 'z)") === missing
+    @test eval_jil("(get-ix init-point)") == 1
+  end
+  @testset "Class precedence list" begin
+    eval_jil("(defclass CplBase () ()) (defclass CplDerived (CplBase) ())
+              (defclass CplMixin () ()) (defclass CplBoth (CplMixin CplDerived) ())
+              (defmethod cpl-who ((x Object)) 'object)
+              (defmethod cpl-who ((x CplBase)) 'base)")
+    @test eval_jil("(cpl-who (new CplBoth))") == :base
+    @test JiL.class_cpl(Main.CplBoth) ==
+          [Main.CplBoth, Main.CplMixin, Main.CplDerived, Main.CplBase, JiL.Object, JiL.Top]
+    # The order of the superclasses is preserved in the subclasses.
+    eval_jil("(defclass CplPrintable () ())
+              (defclass CplWidget (CplMixin CplPrintable) ()) (defclass CplOther (CplMixin) ())
+              (defclass CplButton (CplWidget CplOther) ())")
+    @test JiL.class_cpl(Main.CplButton) ==
+          [Main.CplButton, Main.CplWidget, Main.CplOther, Main.CplMixin, Main.CplPrintable, JiL.Object, JiL.Top]
+    # Object and Top come last no matter what.
+    for supers in [[], [JiL.Top], [JiL.Object, Main.CplBase]]
+      let class = JiL.new_class(:c, supers, [])
+        @test JiL.class_cpl(class)[end-1:end] == [JiL.Object, JiL.Top]
+        @test JiL.class_of(JiL.new(class)) === class
+      end
+    end
+    @test eval_jil("(defclass CplTwice (CplBase CplBase) ()) (cpl-who (new CplTwice))") == :base
+    @test_throws "superclasses of CplBad" eval_jil("(defclass CplBad (CplBase CplDerived) ())")
+  end
+  @testset "Unspecialized parameters" begin
+    eval_jil("(defclass SpecA () ()) (defclass SpecB () ())
+              (defmethod spec-f (x (y SpecA)) 'second-is-a)
+              (defmethod spec-f (x (y SpecB)) 'second-is-b)")
+    @test eval_jil("(spec-f 1 (new SpecA))") == Symbol("second-is-a")
+    @test eval_jil("(spec-f (new SpecA) (new SpecB))") == Symbol("second-is-b")
+  end
+  @testset "Methods with different numbers of parameters" begin
+    eval_jil("(defmethod spec-n ((x SpecA)) 1)
+              (defmethod spec-n ((x SpecA) (y SpecA)) 2)")
+    @test eval_jil("(spec-n (new SpecA))") == 1
+    @test eval_jil("(spec-n (new SpecA) (new SpecA))") == 2
+  end
+  @testset "Methods with fewer specializers than parameters" begin
+    let a = JiL.new(Main.SpecA),
+        generic = JiL.new_generic(:spec_g)
+      JiL.add_method!(generic, JiL.new_method([Main.SpecA], (next, x, rest...) -> (:rest, length(rest))))
+      @test generic(a, 1, 2) == (:rest, 2)
+      JiL.add_method!(generic, JiL.new_method([Main.SpecA, Main.SpecA], (next, x, y) -> :two))
+      @test generic(a, a) == :two
+      @test generic(a, 1) == (:rest, 1)
+      # Both have the same effective specializers, so the second replaces the first.
+      JiL.add_method!(generic, JiL.new_method([Main.SpecA, JiL.Top], (next, x, y) -> :old))
+      JiL.add_method!(generic, JiL.new_method([Main.SpecA], (next, x, y) -> :new))
+      @test generic(a, 1) == :new
+      # The parameter for the next method might have a type.
+      JiL.add_method!(generic, JiL.new_method([Main.SpecB], (next::Function, x) -> :typed))
+      @test generic(JiL.new(Main.SpecB)) == :typed
+      # The specializers might be in any collection, e.g., a list.
+      let generic = JiL.new_generic(:spec_h)
+        JiL.add_method!(generic, JiL.new_method(list(Main.SpecA), (next, x, rest...) -> :rest))
+        JiL.add_method!(generic, JiL.new_method((Main.SpecA,), (next, x) -> :one))
+        @test generic(a) == :one
+      end
+      JiL.add_method!(JiL.print_object, JiL.new_method([Main.SpecB], (next, obj, io) -> print(io, "<my B>")))
+      @test string(JiL.new(Main.SpecB)) == "<my B>"
+      @test startswith(string(a), "<SpecA")
+    end
+  end
+  @testset "No debugging output" begin
+    @test mktemp() do path, io
+      redirect_stdout(() -> eval_jil("(defclass QuietClass () ((a :initform 1)))"), io)
+      close(io)
+      read(path, String)
+    end == ""
+  end
+  @test occursin("Unknown slot option :foo",
+                 sprint(showerror, error_of(() -> eval_jil("(defclass BadSlot () ((a :foo 1)))"))))
+end
 #=
 (define range
 (case-lambda

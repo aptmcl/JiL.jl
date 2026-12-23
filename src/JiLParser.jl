@@ -423,7 +423,7 @@ delimiterP(ch, io) =
   elseif ch == EOF_CHAR
     true
   else
-    ch in "()[]'\" \t\n\r"
+    ch in "()[]'\"`,; \t\n\r"
   end
 
 whitespaceP(ch) =

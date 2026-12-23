@@ -31,6 +31,9 @@ unsourced(x) = x
 sourced_loc(s::Sourced) = getfield(s, :loc)
 sourced_loc(x) = nothing
 
+# Needed to cons onto a Sourced when that widens the element type.
+Base.convert(::Type{List{T}}, s::Sourced) where {T} = convert(List{T}, unsourced(s))
+
 # Deep removal of the wrappers, for forms that become runtime data.
 strip_sourced(s::Sourced) = strip_sourced(unsourced(s))
 strip_sourced(c::Cons) =

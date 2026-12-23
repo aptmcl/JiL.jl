@@ -11,16 +11,16 @@ Maybe we can map the generic function stuff to Julia's multiple dispatch, but I'
 
 (export defclass defgeneric defmethod new)
 
-(def (process-slot-options options) (begin (println options)
+(def (process-slot-options options)
   (if (null? options)
     (list)
     (cons `(def ,(case (car options) 
                    ((:reader) 'reader)
                    ((:writer) 'writer)
                    ((:initform) 'initform)
-                   (else (error "Unknown slot option $(options)")))
+                   (else (error "Unknown slot option " (car options))))
                 ,(cadr options))
-          (process-slot-options (cddr options))))))
+          (process-slot-options (cddr options)))))
 
 (macro defclass (name supers slots)
   (let ((slots (map (lambda (s)
@@ -28,7 +28,6 @@ Maybe we can map the generic function stuff to Julia's multiple dispatch, but I'
                         `(vect ,(car s) ,@(process-slot-options (cdr s)))
                         s))
                     slots)))
-                    (println slots)
     `(@defclass ,name (vect ,@supers) (vect ,@slots))))
 
 (macro defgeneric (name params)

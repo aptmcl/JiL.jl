@@ -16,8 +16,10 @@ with(f, p, newvalue, others...) =
     with(f, others...)
   end
 
-struct ThreadLocalParameter{T}
-  value::T
+# Mutable just to have identity: parameters are keys of the task-local storage,
+# and immutable ones with the same initial value would be the same key.
+mutable struct ThreadLocalParameter{T}
+  const value::T
 end
 
 (p::ThreadLocalParameter{T})() where T = get(task_local_storage(), p, p.value)::T

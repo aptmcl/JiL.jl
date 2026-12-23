@@ -21,7 +21,12 @@ lisp_read(text, offset=1, filename="nofile", line=1) =
   let parser = JiLIO(input=text, offset=offset, filename=Symbol(filename), line=line)
     try
       let lisp_form = read(reader_eof, parser)
-        (lisp_form, parser.offset)
+        # An atom might have read the delimiter that follows it, which still
+        # needs to be processed (e.g., it might start a comment).
+        (lisp_form,
+         pushedCharP(parser) && parser.pushedChar != EOF_CHAR ?
+           prevind(text, parser.offset) :
+           parser.offset)
       end
     catch e
       if e === EOFError()
@@ -61,6 +66,13 @@ get_parser_for(str) =
 // `filename`. Return an svec of (parsed_expr, final_offset)
 =#
 lang_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offset, options) =
+  # Only entire inputs (files and the REPL) might contain JiL. The remaining
+  # options, :statement and :atom, come from Meta.parse, which means Julia.
+  options === :all ?
+    lang_parse_all(text, filename, lineno, offset, options) :
+    julia_parser(text, filename, lineno, offset, options)
+
+lang_parse_all(text, filename, lineno, offset, options) =
   let matched = offset == 0 ? match(r"^#lang:(.+?)\r?\n(.+)$"s, text) : nothing
     isnothing(matched) ?
       julia_jil_parse(text, filename, lineno, offset, options) :
@@ -123,6 +135,78 @@ macro tojulia_toplevel_wrapper(lisp_form)
 end
   
 
+ends_incomplete(ast) =
+  ast isa Expr &&
+  (ast.head === :incomplete ||
+   (ast.head === :toplevel && !isempty(ast.args) && ends_incomplete(ast.args[end])))
+
+ends_in_comment(ast) =
+  ends_incomplete(ast) &&
+  (ast.head === :toplevel ?
+     ends_in_comment(ast.args[end]) :
+     Base.incomplete_tag(ast) === :comment)
+
+is_doc(ast) =
+  Meta.isexpr(ast, :macrocall) && ast.args[1] == GlobalRef(Core, Symbol("@doc"))
+
+#=
+The Julia statement that contains the 0-based position pos or that starts after
+it, searching from offset. This is a loop, and not a recursive function, because
+a file might have more statements than the calls that fit in the stack.
+=#
+statement_around(text, filename, line, offset, pos) =
+  while true
+    let (ast, stop) = julia_parser(text, filename, line, offset, :statement)
+      offset < stop < pos || return (ast, offset, stop)
+      offset = stop
+    end
+  end
+
+#=
+The Julia chunk that starts at the 0-based offset ends right before the next
+line-initial parenthesis, so that it includes the entire line terminator, be it
+LF or CRLF. However, when that leaves the last statement incomplete, the
+parenthesis is part of that statement (e.g., it is inside a string, a call, or a
+function body), so the search continues after it. Jumping over the statement is
+not needed for correctness, but it avoids reparsing it for each of its
+line-initial parentheses, which takes seconds in, e.g., a large array of tuples.
+The jump is only possible when the end of the statement is certain. It is not in
+comments, as the parser skips them, nor in strings that might be documentation,
+because both extend to the following form, which might be a JiL one. When it is
+known that jumping over a statement is not possible, no_jump is the end of that
+statement, to avoid trying again for the parentheses that precede it.
+=#
+julia_chunk_end(text, filename, line, offset, from=offset + 1, no_jump=0) =
+  let next_lisp = findnext("\n(", text, from)
+    if isnothing(next_lisp)
+      lastindex(text)
+    else
+      let pos = first(next_lisp),
+          (chunk, _) = julia_parser(SubString(text, 1, pos), filename, line, offset, :all)
+        if !ends_incomplete(chunk)
+          pos
+        elseif pos < no_jump
+          julia_chunk_end(text, filename, line, offset, last(next_lisp), no_jump)
+        else
+          let (statement, start, stop) = statement_around(text, filename, line, offset, pos)
+            if ends_incomplete(statement) || Meta.isexpr(statement, :error) || is_doc(statement)
+              julia_chunk_end(text, filename, line, start, last(next_lisp), stop)
+            # Julia only identifies incomplete comments at the start of the text.
+            elseif stop <= pos ||
+                   ends_in_comment(first(julia_parser(SubString(text, start + 1, pos), filename, line, 0, :all)))
+              julia_chunk_end(text, filename, line, start, last(next_lisp))
+            else
+              julia_chunk_end(text, filename, line, stop, stop)
+            end
+          end
+        end
+      end
+    end
+  end
+
+julia_chunk(text, filename, line, offset, options) =
+  julia_parser(SubString(text, 1, julia_chunk_end(text, filename, line, offset)), filename, line, offset, options)
+
 julia_jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offset, options) =
   let forms = [],
       start = offset + 1 # lineno is the number of the line that contains it
@@ -143,14 +227,9 @@ julia_jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno,
           end
         end
       else
-        # The Julia chunk ends right before the next line-initial parenthesis,
-        # so that it includes the entire line terminator, be it LF or CRLF.
         # The Julia parser expects the number of the line where the chunk starts.
-        let next_lisp = findnext("\n(", text, offset + 1),
-            line = line_at(text, offset + 1, lineno, start),
-            (ast, new_offset) = isnothing(next_lisp) ? 
-                                  julia_parser(text, filename, line, offset, options) :
-                                  julia_parser(SubString(text, 1, first(next_lisp)), filename, line, offset, options)
+        let line = line_at(text, offset + 1, lineno, start),
+            (ast, new_offset) = julia_chunk(text, filename, line, offset, options)
           if ast isa Expr && ast.head === :toplevel
             # new_offset is already a 0-based boundary, just like offset.
             (append!(forms, ast.args); offset = new_offset)
@@ -176,7 +255,9 @@ julia_jil_parse(text::AbstractString, filename::AbstractString, lineno, offset, 
 const julia_parser = getglobal(Core, :_parse)
 
 install_jil_parser() = begin
-    Core._setparser!(lang_parse)
+    # Julia calls the parser in the world where Julia started (e.g., to load a
+    # package from source), where the methods of lang_parse do not exist yet.
+    Core._setparser!(Base.Fix1(Base.invokelatest, lang_parse))
     :jil
 end
 
