@@ -31,26 +31,54 @@
 
 ;; 3.2. Disjointness of types
 ;; No object satisfies more than one of the following predicates:
-(def (boolean? obj) (isa obj Bool))
-(def (bytevector? obj) (isa obj (julia "Vector{UInt8}")))
-(def (char? obj) (isa obj Char))
-;;eof-object?
-(def (null? lst) (isa lst Nil))
+(def (boolean? obj)
+  "Return whether `obj` is `true` or `false`."
+  (isa obj Bool))
+(def (bytevector? obj)
+  "Return whether `obj` is a vector of bytes, i.e., a `Vector{UInt8}`."
+  (isa obj (julia "Vector{UInt8}")))
+(def (char? obj)
+  "Return whether `obj` is a character."
+  (isa obj Char))
+(def (null? lst)
+  "Return whether `lst` is the empty list. Contrary to `empty?`, `lst` might be anything."
+  (isa lst Nil))
 ;; Sourced wraps a Cons with its source location and is transparent for the list API.
-(def (pair? obj) (or (isa obj Pair) (isa obj Cons) (isa obj Sourced)))
-(def (port? obj) (isa obj IOStream))
-(def (procedure? obj) (isa obj Function))
-(def (string? obj) (isa obj AbstractString))
-(def (symbol? obj) (isa obj Symbol))
-(def (keyword? obj) (isa obj Keyword))
-(def (vector? obj) (isa obj Vector))
+(def (pair? obj)
+  "Return whether `obj` has a `car` and a `cdr`, i.e., whether it is a pair or a non-empty list."
+  (or (isa obj Pair) (isa obj Cons) (isa obj Sourced)))
+(def (port? obj)
+  "Return whether `obj` is an open file, i.e., an `IOStream`."
+  (isa obj IOStream))
+(def (procedure? obj)
+  "Return whether `obj` is a function."
+  (isa obj Function))
+(def (string? obj)
+  "Return whether `obj` is a string of any type."
+  (isa obj AbstractString))
+(def (symbol? obj)
+  "Return whether `obj` is a symbol."
+  (isa obj Symbol))
+(def (keyword? obj)
+  "Return whether `obj` is a keyword, e.g., `#:name`."
+  (isa obj Keyword))
+(def (vector? obj)
+  "Return whether `obj` is a vector."
+  (isa obj Vector))
 
 ;; Other predicates
-(def (list? obj) (or (isa obj Nil) (isa obj Cons) (isa obj Sourced)))
-(def (atom? obj) (not (or (isa obj Pair) (isa obj List))))
+(def (list? obj)
+  "Return whether `obj` is a list. The pairs that do not end in the empty list are not lists."
+  (or (isa obj Nil) (isa obj Cons) (isa obj Sourced)))
+(def (atom? obj)
+  "Return whether `obj` is neither a pair nor a list, not even an empty one."
+  (not (or (isa obj Pair) (isa obj List))))
 ;; The chains of conses that do not end in an empty list are not lists but pairs.
-(def (proper-list? lst) (list? lst))
+(def (proper-list? lst)
+  "Return whether `lst` is a list, just like `list?`."
+  (list? lst))
 (def (list* . args)
+  "Return the list whose last argument is not an element but the tail, e.g., `(list* 1 2 '(3 4))` is `(1 2 3 4)`."
   (let ((args (reverse args)))
     (let loop ((rest (cdr args)) (res (car args)))
       (if (null? rest)
@@ -58,41 +86,48 @@
         (loop (cdr rest) (cons (car rest) res))))))
 
 
-(def (car c) (head c))
-(def (cdr c) (tail c))
-(def (caar c) (car (car c)))
-(def (cadr c) (car (cdr c)))
-(def (cdar c) (cdr (car c)))
-(def (cddr c) (cdr (cdr c)))
-(def (caaar c) (car (car (car c))))
-(def (caadr c) (car (car (cdr c))))
-(def (cadar c) (car (cdr (car c))))
-(def (caddr c) (car (cdr (cdr c))))
-(def (cdaar c) (cdr (car (car c))))
-(def (cdadr c) (cdr (car (cdr c))))
-(def (cddar c) (cdr (cdr (car c))))
-(def (cdddr c) (cdr (cdr (cdr c))))
-(def (caaaar c) (car (car (car (car c)))))
-(def (caaadr c) (car (car (car (cdr c)))))
-(def (caadar c) (car (car (cdr (car c)))))
-(def (caaddr c) (car (car (cdr (cdr c)))))
-(def (cadaar c) (car (cdr (car (car c)))))
-(def (cadadr c) (car (cdr (car (cdr c)))))
-(def (caddar c) (car (cdr (cdr (car c)))))
-(def (cadddr c) (car (cdr (cdr (cdr c)))))
-(def (cdaaar c) (cdr (car (car (car c)))))
-(def (cdaadr c) (cdr (car (car (cdr c)))))
-(def (cdadar c) (cdr (car (cdr (car c)))))
-(def (cdaddr c) (cdr (car (cdr (cdr c)))))
-(def (cddaar c) (cdr (cdr (car (car c)))))
-(def (cddadr c) (cdr (cdr (car (cdr c)))))
-(def (cdddar c) (cdr (cdr (cdr (car c)))))
-(def (cddddr c) (cdr (cdr (cdr (cdr c)))))
+(def (car c)
+  "Return the first element of the list or pair `c`. It is an error if the list is empty."
+  (head c))
+(def (cdr c)
+  "Return the list `c` without its first element, or the second element of the pair `c`."
+  (tail c))
+(def (caar c) "Return `(car (car c))`." (car (car c)))
+(def (cadr c) "Return `(car (cdr c))`." (car (cdr c)))
+(def (cdar c) "Return `(cdr (car c))`." (cdr (car c)))
+(def (cddr c) "Return `(cdr (cdr c))`." (cdr (cdr c)))
+(def (caaar c) "Return `(car (car (car c)))`." (car (car (car c))))
+(def (caadr c) "Return `(car (car (cdr c)))`." (car (car (cdr c))))
+(def (cadar c) "Return `(car (cdr (car c)))`." (car (cdr (car c))))
+(def (caddr c) "Return `(car (cdr (cdr c)))`." (car (cdr (cdr c))))
+(def (cdaar c) "Return `(cdr (car (car c)))`." (cdr (car (car c))))
+(def (cdadr c) "Return `(cdr (car (cdr c)))`." (cdr (car (cdr c))))
+(def (cddar c) "Return `(cdr (cdr (car c)))`." (cdr (cdr (car c))))
+(def (cdddr c) "Return `(cdr (cdr (cdr c)))`." (cdr (cdr (cdr c))))
+(def (caaaar c) "Return `(car (car (car (car c))))`." (car (car (car (car c)))))
+(def (caaadr c) "Return `(car (car (car (cdr c))))`." (car (car (car (cdr c)))))
+(def (caadar c) "Return `(car (car (cdr (car c))))`." (car (car (cdr (car c)))))
+(def (caaddr c) "Return `(car (car (cdr (cdr c))))`." (car (car (cdr (cdr c)))))
+(def (cadaar c) "Return `(car (cdr (car (car c))))`." (car (cdr (car (car c)))))
+(def (cadadr c) "Return `(car (cdr (car (cdr c))))`." (car (cdr (car (cdr c)))))
+(def (caddar c) "Return `(car (cdr (cdr (car c))))`." (car (cdr (cdr (car c)))))
+(def (cadddr c) "Return `(car (cdr (cdr (cdr c))))`." (car (cdr (cdr (cdr c)))))
+(def (cdaaar c) "Return `(cdr (car (car (car c))))`." (cdr (car (car (car c)))))
+(def (cdaadr c) "Return `(cdr (car (car (cdr c))))`." (cdr (car (car (cdr c)))))
+(def (cdadar c) "Return `(cdr (car (cdr (car c))))`." (cdr (car (cdr (car c)))))
+(def (cdaddr c) "Return `(cdr (car (cdr (cdr c))))`." (cdr (car (cdr (cdr c)))))
+(def (cddaar c) "Return `(cdr (cdr (car (car c))))`." (cdr (cdr (car (car c)))))
+(def (cddadr c) "Return `(cdr (cdr (car (cdr c))))`." (cdr (cdr (car (cdr c)))))
+(def (cdddar c) "Return `(cdr (cdr (cdr (car c))))`." (cdr (cdr (cdr (car c)))))
+(def (cddddr c) "Return `(cdr (cdr (cdr (cdr c))))`." (cdr (cdr (cdr (cdr c)))))
 
-(def (list-ref l i) (getindex l (+ i 1)))
+(def (list-ref l i)
+  "Return the element of the list `l` at the index `i`, starting at 0."
+  (getindex l (+ i 1)))
 
 
 (def (append . lsts)
+  "Return the list with the elements of all lists. The last argument is the tail, so it might not be a list."
   (if (null? lsts)
     (list)
     (let ((lsts (reverse lsts)))
@@ -101,12 +136,23 @@
           res
           (loop (cdr rest) (append2 (car rest) res)))))))
 (def (append2 (:: a List) b) (prepend (collect a) b))
-(def (eq? a b) (or (identical a b) (and (isa a Nil) (isa b Nil)))) ;; Nil{Symbol} is not === to, e.g., Nil{String}
-(def (eqv? a b) (or (eq? a b) (and (=== (typeof a) (typeof b)) (isequal a b)))) ;; isequal distinguishes 0.0 from -0.0
-(def (not b) (! b))
-(def (empty? c) (isempty c))
+(def (eq? a b)
+  "Return whether `a` and `b` are the same object. In Julia, immutable values with the same content are the same object."
+  (or (identical a b) (and (isa a Nil) (isa b Nil)))) ;; Nil{Symbol} is not === to, e.g., Nil{String}
+(def (eqv? a b)
+  "Return whether `a` and `b` are `eq?` or have the same type and the same value."
+  (or (eq? a b) (and (=== (typeof a) (typeof b)) (isequal a b)))) ;; isequal distinguishes 0.0 from -0.0
+(def (not b)
+  "Return the opposite of the boolean `b`. Contrary to Scheme, it is an error if `b` is not a boolean."
+  (! b))
+(def (empty? c)
+  "Return whether the collection `c` does not have elements."
+  (isempty c))
 
 (def (as-list v)
+  "Return the list that corresponds to `v`, which might be a list, a tuple, or a pair.
+
+The last element of a pair is marked with `...`, e.g., `(as-list '(1 2 . 3))` is `(1 2 (... 3))`."
   (if (list? v)
     v
     (if (isa v Tuple)
@@ -118,11 +164,18 @@
 
 (export assq assv assoc memq memv member)
 
-(def (assq k alist) (assoc k alist eq?))
+(def (assq k alist)
+  "Return the first element of the association list `alist` whose `car` is `eq?` to `k`, or `false`."
+  (assoc k alist eq?))
 
-(def (assv k alist) (assoc k alist eqv?))
+(def (assv k alist)
+  "Return the first element of the association list `alist` whose `car` is `eqv?` to `k`, or `false`."
+  (assoc k alist eqv?))
 
 (def (assoc k alist (kw compare equal?))
+  "Return the first element of the association list `alist` whose `car` is equal to `k`, or `false`.
+
+The optional `compare` replaces `equal?`."
   (let loop ((alist alist))
     (if (null? alist)
       false
@@ -130,11 +183,18 @@
         (car alist)
         (loop (cdr alist))))))
 
-(def (memq k list) (member k list eq?))
+(def (memq k list)
+  "Return the part of the list that starts at the first element that is `eq?` to `k`, or `false`."
+  (member k list eq?))
 
-(def (memv k list) (member k list eqv?))
+(def (memv k list)
+  "Return the part of the list that starts at the first element that is `eqv?` to `k`, or `false`."
+  (member k list eqv?))
 
 (def (member k list (kw compare equal?))
+  "Return the part of the list that starts at the first element that is equal to `k`, or `false`.
+
+The optional `compare` replaces `equal?`."
   (let loop ((list list))
     (if (null? list)
       false
@@ -143,8 +203,7 @@
         (loop (cdr list))))))
 
 ;;Math
-(export ;;+nan.0 -nan.0 +inf.0 -inf.0 These are now literals
-        zero? positive? negative? odd? even? 
+(export zero? positive? negative? odd? even? 
         number? real? complex? rational? integer?
         exact? inexact? exact-integer?
         finite? infinite? nan? 
@@ -155,76 +214,156 @@
         square expt
         =)
 
-;;This needs to be discussed
-;;(module-def Base (/ x) (/ 1 x))
-;;(module-def Base (/ (:: x Int)) (// 1 x))
-;;(defconst +nan.0 NaN)
-;;(defconst -nan.0 NaN)
-;;(defconst +inf.0 Inf)
-;;(defconst -inf.0 (- Inf))
-(def (zero? x) (iszero x))
-(def (positive? x) (> x 0))
-(def (negative? x) (< x 0))
-(def (odd? n) (isodd n))
-(def (even? n) (iseven n))
+(def (zero? x)
+  "Return whether the number `x` is zero."
+  (iszero x))
+(def (positive? x)
+  "Return whether the number `x` is greater than zero."
+  (> x 0))
+(def (negative? x)
+  "Return whether the number `x` is less than zero."
+  (< x 0))
+(def (odd? n)
+  "Return whether the integer `n` is odd."
+  (isodd n))
+(def (even? n)
+  "Return whether the integer `n` is even."
+  (iseven n))
 ;; In Scheme we have the following implications
 ;; integer? => rational? => real? => complex?
-(def (integer? obj) (and (number? obj) (isinteger obj)))
-(def (rational? obj) (and (real? obj) (isfinite obj)))
-(def (real? obj) (and (number? obj) (isreal obj)))
+(def (integer? obj)
+  "Return whether `obj` is a number with an integer value, e.g., `3` and `3.0`."
+  (and (number? obj) (isinteger obj)))
+(def (rational? obj)
+  "Return whether `obj` is a finite real number."
+  (and (real? obj) (isfinite obj)))
+(def (real? obj)
+  "Return whether `obj` is a real number."
+  (and (number? obj) (isreal obj)))
 ;; In Julia, but not in Scheme, booleans are numbers. Also, string->number returns false for invalid strings.
-(def (number? obj) (and (isa obj Number) (not (boolean? obj))))
-(def (complex? obj) (number? obj))
-(def (exact? obj) (or (exact-integer? obj) (isa obj Rational))) ;; Not exactly correct ...
-(def (inexact? obj) (isa obj AbstractFloat))
-(def (exact-integer? obj) (and (isa obj Integer) (not (boolean? obj))))
-(def (finite? obj) (isfinite obj))
-(def (infinite? obj) (isinf obj))
-(def (nan? obj) (isnan obj))
+(def (number? obj)
+  "Return whether `obj` is a number. Contrary to Julia, booleans are not numbers."
+  (and (isa obj Number) (not (boolean? obj))))
+(def (complex? obj)
+  "Return whether `obj` is a number, just like `number?`."
+  (number? obj))
+(def (exact? obj)
+  "Return whether `obj` is an integer or a fraction."
+  (or (exact-integer? obj) (isa obj Rational))) ;; Not exactly correct ...
+(def (inexact? obj)
+  "Return whether `obj` is a floating-point number."
+  (isa obj AbstractFloat))
+(def (exact-integer? obj)
+  "Return whether `obj` is an integer that is not represented as a floating-point number."
+  (and (isa obj Integer) (not (boolean? obj))))
+(def (finite? obj)
+  "Return whether the number `obj` is neither infinite nor NaN."
+  (isfinite obj))
+(def (infinite? obj)
+  "Return whether the number `obj` is infinite."
+  (isinf obj))
+(def (nan? obj)
+  "Return whether the number `obj` is NaN."
+  (isnan obj))
 
 (def (exact-integer-sqrt n)
+  "Return the integer square root of `n` and the remainder, e.g., `(4, 1)` for `17`."
   (let ((r (isqrt n)))
     (tuple r (- n (* r r)))))
 
-(def (floor/ n1 n2) (fldmod n1 n2))
-(def (floor-quotient n1 n2) (fld n1 n2))
-(def (floor-remainder n1 n2) (mod n1 n2))
-(def (truncate/ n1 n2) (divrem n1 n2))
-(def (truncate-quotient n1 n2) (div n1 n2))
-(def (truncate-remainder n1 n2) (rem n1 n2))
+(def (floor/ n1 n2)
+  "Return the `floor-quotient` and the `floor-remainder` of `n1` and `n2`."
+  (fldmod n1 n2))
+(def (floor-quotient n1 n2)
+  "Return the quotient of `n1` and `n2`, rounded towards minus infinity."
+  (fld n1 n2))
+(def (floor-remainder n1 n2)
+  "Return the remainder of the `floor-quotient`, which has the sign of `n2`."
+  (mod n1 n2))
+(def (truncate/ n1 n2)
+  "Return the `truncate-quotient` and the `truncate-remainder` of `n1` and `n2`."
+  (divrem n1 n2))
+(def (truncate-quotient n1 n2)
+  "Return the quotient of `n1` and `n2`, rounded towards zero."
+  (div n1 n2))
+(def (truncate-remainder n1 n2)
+  "Return the remainder of the `truncate-quotient`, which has the sign of `n1`."
+  (rem n1 n2))
 
 ;;exact, floor, ceiling, truncate, round, and rationalize are defined in Library.jl
 
-(def (expt b e) (^ b e))
-(def (square n) (* n n))
+(def (expt b e)
+  "Return `b` raised to the power `e`."
+  (^ b e))
+(def (square n)
+  "Return the square of the number `n`."
+  (* n n))
 
-(def (= (... args)) (chained == (... args)))
+(def (= (... args))
+  "Return whether all arguments are equal, as in Julia's `==`."
+  (chained == (... args)))
 
 ;; 6.8 Vectors
-(def (make-vector k) (julia "Vector{Any}(undef, k)"))
+(def (make-vector k)
+  "Create a vector with `k` elements. All have the value `init` or, without it, no value."
+  (julia "Vector{Any}(undef, k)"))
 (def (make-vector k init) (julia "Vector{Any}([init for i in 1:k])"))
-(def (vector) (julia "Any[]"))
+(def (vector)
+  "Create a vector with the arguments, which keep their types."
+  (julia "Any[]"))
 (def (vector (... args)) (collect args)) ;;Not Base.vect, as it converts, e.g., 1 and 2.5 to floats
-(def (vector-length v) (length v))
-(def (vector-ref v i) (getindex v (+ i 1)))
-(def (vector-set! v i val) (setindex! v val (+ i 1)))
-(def (vector->list vector) (list (... vector)))
+(def (vector-length v)
+  "Return the number of elements of the vector `v`."
+  (length v))
+(def (vector-ref v i)
+  "Return the element of the vector `v` at the index `i`, starting at 0."
+  (getindex v (+ i 1)))
+(def (vector-set! v i val)
+  "Replace the element of the vector `v` at the index `i`, starting at 0, by `val`."
+  (setindex! v val (+ i 1)))
+(def (vector->list vector)
+  "Return the list of the elements of the vector from `start` up to, but not including, `stop`.
+
+These are optional and start at 0."
+  (list (... vector)))
 (def (vector->list vector start) (list (... (julia "vector[start+1:end]"))))
 (def (vector->list vector start stop) (list (... (julia "vector[start+1:stop]"))))
-(def (list->vector list) (vector_from list))
-(def (vector->string vector) (string (... vector)))
+(def (list->vector list)
+  "Return the vector with the elements of the list."
+  (vector_from list))
+(def (vector->string vector)
+  "Return the string with the characters of the vector from `start` up to, but not including, `stop`.
+
+These are optional and start at 0."
+  (string (... vector)))
 (def (vector->string vector start) (string (... (julia "vector[start+1:end]"))))
 (def (vector->string vector start stop) (string (... (julia "vector[start+1:stop]"))))
-(def (string->vector string) (collect string)) ;;The indexes of strings are bytes, but the ones of vectors are characters
+(def (string->vector string)
+  "Return the vector of the characters of the string from `start` up to, but not including, `stop`.
+
+These are optional and start at 0."
+  (collect string)) ;;The indexes of strings are bytes, but the ones of vectors are characters
 (def (string->vector string start) (vector-copy (collect string) start))
 (def (string->vector string start stop) (vector-copy (collect string) start stop))
-(def (vector-copy vector) (julia "vector[1:end]"))
+(def (vector-copy vector)
+  "Return a new vector with the elements of the vector from `start` up to, but not including, `stop`.
+
+These are optional and start at 0."
+  (julia "vector[1:end]"))
 (def (vector-copy vector start) (julia "vector[start+1:end]"))
 (def (vector-copy vector start stop) (julia "vector[start+1:stop]"))
-(def (vector-copy! to at from) (copyto! to (+ at 1) from 1 (length from)))
+(def (vector-copy! to at from)
+  "Replace the elements of the vector `to`, starting at the index `at`, by the ones of the vector `from`.
+
+The optional `start` and `stop` select the elements of `from`. All indexes start at 0."
+  (copyto! to (+ at 1) from 1 (length from)))
 (def (vector-copy! to at from start) (copyto! to (+ at 1) from (+ start 1) (- (length from) start)))
 (def (vector-copy! to at from start stop) (copyto! to (+ at 1) from (+ start 1) (- stop start)))
-(def (vector-fill! vector fill) (fill! vector fill))
+(def (vector-fill! vector fill)
+  "Replace the elements of the vector, from `start` up to, but not including, `stop`, by `fill`.
+
+These are optional and start at 0."
+  (fill! vector fill))
 (def (vector-fill! vector fill start) (vector-fill! vector fill start (length vector)))
 (def (vector-fill! vector fill start stop)
   (begin
@@ -236,21 +375,42 @@
 ;; Strings
 (export string=? string->symbol symbol->string string->number number->string string-ci=?)
 
-(def (string=? (... strings)) (chained == (... strings)))
+(def (string=? (... strings))
+  "Return whether all strings are equal."
+  (chained == (... strings)))
 
-(def (string->symbol s) (Symbol s))
+(def (string->symbol s)
+  "Return the symbol whose name is the string `s`."
+  (Symbol s))
 
-(def (symbol->string s) (String s))
+(def (symbol->string s)
+  "Return the name of the symbol `s`."
+  (String s))
 
-(def (string->number s (kw base 10)) (string_to_number s base))
+(def (string->number s (kw base 10))
+  "Return the number that has the text `s` in JiL code, in the optional radix `base`, or `false`."
+  (string_to_number s base))
 
-(def (number->string n (kw base 10)) (number_to_string n base))
+(def (number->string n (kw base 10))
+  "Return the text of the number `n` in JiL code, in the optional radix `base`."
+  (number_to_string n base))
 
-(def (string-ci=? s1 s2) (julia "Unicode.isequal_normalized(s1, s2, casefold=true)"))
+(def (string-ci=? s1 s2)
+  "Return whether all strings are equal, ignoring the difference between uppercase and lowercase."
+  (julia "Unicode.isequal_normalized(s1, s2, casefold=true)"))
 (def (string-ci=? (... strings)) (chained string-ci=? (... strings)))
 
 ;; Parameters
 (export make-parameter)
 
 (def (make-parameter init (kw converter identity))
+  "Create a parameter: a function whose value is `init` except inside a `parameterize`.
+
+The optional `converter` is applied to all values that the parameter receives.
+
+```
+(def radix (make-parameter 10))
+(radix) ; 10
+(parameterize ((radix 2)) (radix)) ; 2
+```"
   (Parameter init converter))

@@ -185,7 +185,7 @@ is_julia(text, filename, lineno, offset) =
   end
 
 addform!(forms, form) =
-  form isa Expr && form.head === :toplevel ?
+  Meta.isexpr(form, :toplevel) ?
     append!(forms, form.args) :
     push!(forms, form)
 
@@ -219,7 +219,8 @@ jil_parse(text::String, filename::String, lineno, offset, options) =
     (Expr(:toplevel, forms...), offset)
   end
 
-debug_lisp_to_julia = false
+# With a GlobalRef, the macro does not need to be visible where the forms are.
+const wrapper_ref = GlobalRef(@__MODULE__, Symbol("@tojulia_toplevel_wrapper"))
 
 # The line is the one of the offset. After an error, there is nothing else to parse.
 jil_parse_1(text, offset, filename="nofile", line=1) =
@@ -228,8 +229,8 @@ jil_parse_1(text, offset, filename="nofile", line=1) =
       lisp_form === reader_eof ?
         (lisp_form, new_offset) :
         let loc = something(sourced_loc(lisp_form), LineNumberNode(line, Symbol(filename))),
-            julia_form = Expr(:macrocall, Symbol("@tojulia_toplevel_wrapper"), loc, lisp_form)
-          debug_lisp_to_julia && println(" <=> ", julia_form)
+            julia_form = Expr(:macrocall, wrapper_ref, loc, lisp_form)
+          debug_lisp_to_julia[] && println(" <=> ", julia_form)
           (julia_form, new_offset)
         end
     end
@@ -237,13 +238,18 @@ jil_parse_1(text, offset, filename="nofile", line=1) =
     e isa ReadError ? (error_form(e), ncodeunits(text) + 1) : rethrow()
   end
 
-export @tojulia_toplevel_wrapper
 macro tojulia_toplevel_wrapper(lisp_form)
   let julia_expr = tojulia_toplevel(lisp_form, __module__)
-    debug_lisp_to_julia && println(" => ", julia_expr)
-    esc(julia_expr)
+    esc(debug_lisp_to_julia[] ? shown_expansion(julia_expr, __module__) : julia_expr)
   end
 end
+
+# The macros must not be expanded again, because they might have side effects.
+shown_expansion(julia_expr, mod) =
+  let expansion = macroexpand(mod, julia_expr)
+    println(" => ", clean_expr(expansion))
+    expansion
+  end
   
 
 ends_incomplete(ast) = ends_in((:incomplete,), ast)
@@ -410,6 +416,13 @@ jil_parse(text::AbstractString, filename::AbstractString, lineno, offset, option
 julia_jil_parse(text::AbstractString, filename::AbstractString, lineno, offset, options) =
   julia_jil_parse(String(text), String(filename), lineno, offset, options)
 
+"""
+    install_jil_parser()
+
+Make Julia accept JiL forms in files, strings and in the REPL.
+
+This is automatic when JiL is loaded. See [`restore_julia_parser`](@ref).
+"""
 install_jil_parser() = begin
     # Julia calls the parser in the world where Julia started (e.g., to load a
     # package from source), where the methods of lang_parse do not exist yet.
@@ -417,8 +430,12 @@ install_jil_parser() = begin
     :jil
 end
 
+"""
+    restore_julia_parser()
+
+Make Julia use its own parser again, which does not accept JiL forms.
+"""
 restore_julia_parser() = begin
     Core._setparser!(original_parser)
     :julia
 end
-#restore_julia_parser()

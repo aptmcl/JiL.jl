@@ -353,10 +353,10 @@ read_string(r) =
 #=
 The escape sequences are the ones of Julia, including the ones that remove the special
 meaning of a character in Julia. A backslash at the end of a line joins it to the next one,
-without the whitespace around the line break.
+without the whitespace around the line break. A line break is always just a newline character.
 =#
 unescape(content) =
-  unescape_string(replace(content, r"\\(?:[ \t]*\r?\n[ \t]*|.)"s => unescape_special))
+  unescape_string(replace(content, r"\\(?:[ \t]*\r?\n[ \t]*|.)"s => unescape_special, r"\r\n?" => "\n"))
 
 unescape_special(escape) =
   occursin('\n', escape) ? "" :

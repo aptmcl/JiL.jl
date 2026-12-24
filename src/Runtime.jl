@@ -67,6 +67,12 @@ end
 # Parameter{Int}(1) only accepts integers, but the compiler knows the type of its value.
 Parameter(value, converter=identity) = Parameter{Any}(value, converter)
 
+"""
+The previous name of the type of the parameters, e.g., `ThreadLocalParameter(1)`.
+
+The value of a parameter depends on the task, and not on the thread. See [`with`](@ref). In JiL, use
+`make-parameter` and `parameterize`.
+"""
 const ThreadLocalParameter = Parameter # The previous name
 
 (p::Parameter)() = p.binding[][]
@@ -125,6 +131,13 @@ also accepts Julia exceptions, so JiL code can inspect either kind.
 =#
 export JiLError
 
+"""
+    JiLError(message, irritants=())
+
+An error with a message and a list of the values that caused it.
+
+The functions `error-object-message` and `error-object-irritants` return these.
+"""
 struct JiLError <: Exception
   msg::String
   irritants::Any

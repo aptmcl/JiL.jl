@@ -2,19 +2,43 @@ export List, Nil, Cons, list, cons, nil, head, tail
 
 abstract type Tree{L,R} end
 
+"""
+A list with elements of type `E`, which is either [`Nil`](@ref) or [`Cons`](@ref).
+
+Lists are immutable. They can be iterated and used with `length`, `map`, `filter`, `reverse`, etc.
+"""
 abstract type List{E} <: Tree{E,List{E}} end
 
+"""
+The empty list. See [`nil`](@ref).
+"""
 struct Nil{E} <: List{E} end
 
+"""
+A non-empty list, with its first element and the list of the others. See [`cons`](@ref).
+"""
 struct Cons{E} <: List{E}
   head::E
   tail::List{E}
 end
 
-#Base.Pair(h::T, t::List{L}) where {T, L} = Cons{typejoin(T, L)}(h, t)
-
+"""
+The empty list.
+"""
 const nil = Nil{Union{}}()
 
+"""
+    cons(first, rest)
+
+Return the list with the element `first` followed by the ones of the list `rest`. If `rest` is not a
+list, return a pair.
+
+# Example
+```julia
+cons(1, list(2, 3)) # (1 2 3)
+cons(1, 2) # (1 . 2)
+```
+"""
 cons(h::F, t::List{E}) where {E,F<:E} = Cons{E}(h, t)
 cons(h::F, t::List{E}) where {E,F} =
   let Type = typejoin(F, E)
@@ -28,9 +52,6 @@ end
 
 cons(a::A, d::D) where {A,D} = Pair(a, d)
 
-#=
-(::Colon)(h::T, t::List{L}) where {T, L} = cons(h, t)
-=#
 Base.convert(::Type{List{T1}}, l::Nil{T2}) where {T1, T2 <: T1} = Nil{T1}()
 Base.convert(::Type{List{T1}}, l::Cons{T2}) where {T1, T2 <: T1} =
   T1 === T2 ? l : prepend(T1, collect(l), Nil{T1}())
@@ -54,6 +75,18 @@ Base.getindex(lst::Cons, i) =
 
 Base.eltype(lst::List{T}) where {T} = T
 
+"""
+    list(elements...)
+    list(generator)
+
+Return the list of the elements.
+
+# Example
+```julia
+list(1, 2, 3) # (1 2 3)
+list(x^2 for x in 1:3) # (1 4 9)
+```
+"""
 list(elts...) =
   let l = nil
     for i = length(elts):-1:1
@@ -95,7 +128,17 @@ joined_eltype(elts, T) =
 
 joined_type(F, E) = F <: E ? E : typejoin(F, E)
 
+"""
+    head(l)
+
+Return the first element of the list or pair `l`. It is an error if the list is empty.
+"""
 head(x::Cons{E}) where {E} = x.head::E
+"""
+    tail(l)
+
+Return the list `l` without its first element, or the second element of the pair `l`.
+"""
 tail(x::Cons{E}) where {E} = x.tail::List{E}
 head(x::Nil) = error("head applied to an empty list")
 tail(x::Nil) = error("tail applied to an empty list")
@@ -197,8 +240,6 @@ vector_from(elts) =
 
 widened(T, e) = e isa T ? T : Base.promote_typejoin(T, typeof(e))
 
-# This amounts to type piracy, so let's avoid it.
-#Base.cat() = list()
 Base.cat(lst::List, lsts::List...) =
   let T = eltype(lst),
       n = length(lst)

@@ -57,12 +57,9 @@ jil_type_name(T) =
 
 # Depending on the Julia version, frames carry a MethodInstance directly
 # or wrapped in a CodeInstance.
-frame_method_instance(frame::StackFrame) =
-  let l = frame.linfo
-    l isa Core.MethodInstance ? l :
-    l isa Core.CodeInstance && l.def isa Core.MethodInstance ? l.def :
-    nothing
-  end
+method_instance(info) = nothing
+method_instance(info::Core.MethodInstance) = info
+method_instance(info::Core.CodeInstance) = method_instance(info.def)
 
 #=
 The JiL rendering of a method signature: (name (:: arg Type) ...), with
@@ -72,38 +69,36 @@ rendering.
 =#
 sexpr_frame(mi::Core.MethodInstance, frame::StackFrame) =
   try
-    let m = mi.def
-      m isa Method || return frame
-      let names = Base.method_argnames(m)[2:end],
-          types = collect(Base.unwrap_unionall(mi.specTypes).parameters)[2:end],
-          parts = String[string(m.name)]
-        for (i, n) in enumerate(names)
-          let t = i <= length(types) ? types[i] : Any,
-              vararg = m.isva && i == length(names)
-            push!(parts,
-                  vararg ? "(... $n)" :
-                  t === Any ? string(n) : "(:: $n $(jil_type_name(t)))")
-          end
-        end
-        StackFrame(Symbol("(", join(parts, " "), ")"), frame.file, frame.line,
-                   nothing, frame.from_c, frame.inlined, frame.pointer)
-      end
-    end
+    renamed_frame(frame, method_signature(mi.def, mi.specTypes))
   catch
     frame
   end
 
+# The toplevel code has a module instead of a method
+method_signature(m::Method, spec_types) =
+  let names = Base.method_argnames(m)[2:end],
+      types = collect(Base.unwrap_unionall(spec_types).parameters)[2:end],
+      parameter(i, name) =
+        let type = get(types, i, Any)
+          m.isva && i == length(names) ? "(... $name)" :
+          type === Any ? string(name) :
+          "(:: $name $(jil_type_name(type)))"
+        end
+    Symbol("(", join([string(m.name); map(parameter, eachindex(names), names)], " "), ")")
+  end
+
+# Without the method, Julia shows the name of the frame as it is.
+renamed_frame(frame, name) =
+  StackFrame(name, frame.file, frame.line, nothing, frame.from_c, frame.inlined, frame.pointer)
+
 # A named-lambda frame without method information (e.g. inlined) still
 # reads better without its closure-type rendering.
 demangle_frame(frame::StackFrame) =
-  occursin("lambda:", String(frame.func)) ?
-    StackFrame(frame.func, frame.file, frame.line,
-               nothing, frame.from_c, frame.inlined, frame.pointer) :
-    frame
+  occursin("lambda:", String(frame.func)) ? renamed_frame(frame, frame.func) : frame
 
 jil_frame(frame::StackFrame) =
-  let mi = frame_method_instance(frame)
-    mi isa Core.MethodInstance && is_jil_frame(frame) ?
+  let mi = method_instance(frame.linfo)
+    !isnothing(mi) && is_jil_frame(frame) ?
       sexpr_frame(mi, frame) :
       demangle_frame(frame)
   end
@@ -126,6 +121,13 @@ scrub_expr(extra_scrub, world) =
 # The previous method returns some values that are not backtraces, e.g., nothing.
 jil_scrub(bt) = bt
 
+"""
+    install_jil_backtraces()
+
+Make the REPL show the functions of JiL as s-expressions in the stack traces and hide the internal ones.
+
+This is automatic in interactive sessions. See [`restore_julia_backtraces`](@ref).
+"""
 install_jil_backtraces() = begin
   backtraces_installed[] && return nothing
   backtraces_installed[] = true
@@ -134,6 +136,11 @@ install_jil_backtraces() = begin
   nothing
 end
 
+"""
+    restore_julia_backtraces()
+
+Make the REPL show again the stack traces of Julia.
+"""
 restore_julia_backtraces() = begin
   backtraces_installed[] || return nothing
   backtraces_installed[] = false
@@ -144,8 +151,8 @@ end
 ####################################################################
 # MethodError hints
 
-jil_value_repr(x) =
-  x isa Symbol ? string("'", x) : sprint(show, x)
+jil_value_repr(x) = sprint(show, x)
+jil_value_repr(x::Symbol) = string("'", x)
 
 involves_jil(f, args) =
   try

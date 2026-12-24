@@ -1,7 +1,11 @@
+"""
+JiL is a Lisp syntax for Julia. After `using JiL`, an open parenthesis at the beginning of a line starts
+a JiL form, e.g., `(+ 1 2)`, in the REPL and in the files that are loaded from then on.
+"""
 module JiL
 using Unicode
 
-export debug_lisp_to_julia, install_jil_parser, restore_julia_parser, tojulia, @jil_str, @jilm_str, @jilEval_str, @jilLocal_str, @julia_str
+export install_jil_parser, restore_julia_parser, @jil_str, @jilm_str, @jilEval_str, @jilLocal_str, @julia_str
 include("Runtime.jl")
 include("List.jl")
 include("Sourced.jl")
@@ -19,31 +23,37 @@ include("Boot2.jil") # More useful macros (define, when, etc)
 include("JOS.jil")   # The JiL Object System, the wrappers written in JiL
 restore_julia_parser()
 
-# The toplevel args interleave LineNumberNodes with the parsed forms.
-single_form(ast) =
-  let forms = ast isa Expr && ast.head == :toplevel ?
-                filter(x -> !(x isa LineNumberNode), ast.args) :
-                [ast]
-    length(forms) == 1 ? forms[1] : nothing
+# The function is applied to each form of a :toplevel, because Julia does not expand the macros there.
+map_toplevel(f, ast) =
+  let forms = [f(form) for form in ast.args if !(form isa LineNumberNode)]
+    length(forms) == 1 ? forms[1] : Expr(:toplevel, forms...)
   end
 
-form_exception(form) =
-  let detail = form.args[1]
-    detail isa Exception ? detail : Meta.ParseError(detail)
-  end
+as_exception(detail::Exception) = detail
+as_exception(message) = Meta.ParseError(message)
 
 # The forms of the text of a string macro, whose syntax errors are reported immediately.
 parse_jil_string(str, loc=LineNumberNode(1, :nofile)) =
   let (ast, _) = jil_parse(str, String(something(loc.file, :nofile)), loc.line, 0, :all)
-    ends_in_error(ast) ? throw(form_exception(ast.args[end])) : ast
+    ends_in_error(ast) ? throw(as_exception(ast.args[end].args[1])) : ast
   end
 
+"""
+    jil"forms"
+
+Return the Julia code that corresponds to the JiL forms, without evaluating it. In this code, all macros
+are expanded and there are no line numbers. If there are several forms, the result is a `:toplevel`
+expression. As the forms are not evaluated, they cannot use the macros that are defined in the same string.
+
+# Example
+```julia
+jil"(def (f x) (+ x 1))" # :(f(x) = x + 1)
+```
+"""
 macro jil_str(str)
-  let ast = parse_jil_string(str),
-      form = single_form(ast)
-    isnothing(form) ?
-      :(clean_expr!((@macroexpand($ast)))) :
-      :(clean_expr!((@macroexpand($form))))
+  let expansion(form) = :(clean_expr(@macroexpand($form))),
+      forms = map_toplevel(expansion, parse_jil_string(str))
+    Meta.isexpr(forms, :toplevel) ? :(Expr(:toplevel, $(forms.args...))) : forms
   end
 end
 
@@ -95,22 +105,23 @@ macro jilLocal_str(str)
   end
 end
 
+"""
+    jilm"forms"
+
+Return the same as [`@jil_str`](@ref), but expanding the forms while the string macro itself is being
+expanded. Thus, the macros that the forms use must have been defined before that.
+"""
 macro jilm_str(str)
-  let ast = parse_jil_string(str),
-      form = single_form(ast)
-    esc(isnothing(form) ?
-          QuoteNode(clean_expr!(macroexpand(__module__, ast))) :
-          QuoteNode(clean_expr!(macroexpand(__module__, form))))
-  end
+  esc(QuoteNode(map_toplevel(form -> clean_expr(macroexpand(__module__, form)), parse_jil_string(str))))
 end
 
+"""
+    julia"code"
 
+Return the Julia code of the string, without line numbers, to compare it with the one of [`@jil_str`](@ref).
+"""
 macro julia_str(str)
-  esc(QuoteNode(clean_expr!(Meta.parse(str))))
-end
-
-macro current_module()
-  __module__
+  esc(QuoteNode(clean_expr(Meta.parse(str))))
 end
 
 __init__() = begin

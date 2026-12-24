@@ -15,8 +15,6 @@ the tail cells of a Sourced form are plain conses while nested compound
 subforms carry their own wrappers.
 =#
 
-export Sourced, sourced, unsourced, sourced_loc, strip_sourced
-
 struct Sourced{E} <: List{E}
   form::Cons{E}
   loc::LineNumberNode

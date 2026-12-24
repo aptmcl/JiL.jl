@@ -36,6 +36,9 @@ new_module_scope(mod) =
 
 const JiL_scope = new_module_scope(@__MODULE__)
 
+# Whether to print the Julia code that corresponds to each JiL form.
+const debug_lisp_to_julia = Ref(false)
+
 print_scope_defs(io, defs) = begin
   for (k, v) in defs
       println(io, "  [$k => $(typeof(v))]")
@@ -45,7 +48,6 @@ end
 Base.show(io::IO, scope::ModuleScope) =
   begin
     println(io, "Scope:", nameof(scope.mod))
-    #print_scope_defs(io, scope.defs)
   end
 
 #=
@@ -275,34 +277,29 @@ islocal(name, scope::MacroScope) = islocal(name, scope.parent)
 #=
 Defined macros need to be registered so that we know what to do when they are called.
 =#
-# Macros
 # For now, nothing fancy, no phases, no hygiene, just CL-like macros
 struct JiLMacro
-  name
-  scope
-  parameters
-  body
+  mod::Module # where the Julia macro is defined
+  name::Symbol # of the Julia macro
+  parameters::Any # The parameters and the body are only for show, and they can be any form
+  body::Any
 end
 
 Base.show(io::IO, m::JiLMacro) =
-  begin
-    println(io, "(macro $(m.name) $(m.parameters) $(m.body))")
-  end
+  println(io, "(macro $(m.name) $(m.parameters) $(m.body))")
 
-# For now, nothing fancy, no phases, no hygiene, just CL-like symbol macros
 struct JiLSymbolMacro
-  name
-  scope
-  body
+  mod::Module
+  name::Symbol
+  body::Any
 end
+
+Base.show(io::IO, m::JiLSymbolMacro) =
+  println(io, "(symbol-macro $(m.name) $(m.body))")
 
 macro_or_nothing(def) = nothing
 macro_or_nothing(def::Union{JiLMacro, JiLSymbolMacro}) = def
 
-Base.show(io::IO, m::JiLSymbolMacro) =
-  begin
-    println(io, "(symbol-macro $(m.name) $(m.body))")
-  end
 ######################################################
 # The fundamental operation is the conversion to Julia
 tojulia(form::Any, scope) = error("Unknown form '$(form)' of type $(typeof(form))")
@@ -506,11 +503,6 @@ body_form(op, forms) =
   end
 
 
-# If we don't know the module, we assume that it is the JiL_scope
-#tojulia_toplevel(form) =
-#  tojulia_toplevel(form, JiL_scope)
-
-
 # Self-evaluating forms
 tojulia(form::Number, scope) = form
 
@@ -523,6 +515,9 @@ tojulia(form::Nil, scope) = form
 tojulia(form::Array, scope) = strip_sourced(form)
 
 export Keyword
+"""
+A keyword of JiL, e.g., `#:name`, whose value is itself.
+"""
 struct Keyword
   sym::Symbol
 end
@@ -536,19 +531,7 @@ from a symbol being evaluated. Only in latter should we attempt to expand symbol
 We are not considering the CL exception of generalized assignment of symbol macros.
 =#
 
-#=
-Due to the fact that dots are a legitimate character in Scheme, 
-we should not do this:
-tojulia_var(form::Symbol, scope) =
-  let token = String(form)
-    '.' in token ?
-      let (pkg, name) = split(token, '.')
-        Expr(:., Symbol(pkg), QuoteNode(Symbol(name)))
-      end :
-      form
-  end
-=#
-
+# The dots are not special, as they are a legitimate character of the names in Scheme.
 tojulia_var(form::Symbol, scope) =
   form === :_ ?
     :_x :
@@ -615,6 +598,7 @@ const cons_ref = GlobalRef(@__MODULE__, :cons)
 const append_ref = GlobalRef(@__MODULE__, :append)
 const list_to_vector_ref = GlobalRef(@__MODULE__, Symbol("list->vector"))
 const equal_ref = GlobalRef(@__MODULE__, :(=))
+const clean_expr_ref = GlobalRef(@__MODULE__, :clean_expr)
 
 tojulia(form::GlobalRef, scope) = form
 
@@ -711,6 +695,10 @@ const toplevel_macros = Symbol.(("@eval", "@everywhere"))
 const scoped_macros =
   Symbol.(("@testset", "@async", "@task", "@sync", "@spawn", "@spawnat", "@fetch", "@fetchfrom", "@lock"))
 
+# The Julia macros that do not evaluate their arguments or expect them to fail. The definitions there
+# cannot be documented, because they might not exist.
+const undefining_macros = Symbol.(("@macroexpand", "@macroexpand1", "@test_throws"))
+
 macro_arguments_scope(op, scope) =
   op in toplevel_macros ? evaluated_scope(scope) :
   op in scoped_macros ? new_local_scope([], scope) :
@@ -718,12 +706,20 @@ macro_arguments_scope(op, scope) =
 
 tojulia_macrocall(op, args, scope) =
   let args = tojulia_vector(args, macro_arguments_scope(op, scope)),
+      is_toplevel = op in toplevel_macros,
       # The toplevel macros define the names themselves, maybe in another module
-      globals = op in toplevel_macros ? Symbol[] : collect(Symbol, Iterators.flatmap(global_names, args)),
-      call = Expr(:macrocall, tojulia(op, scope), current_loc[],
-                  # An isolated name might not be a variable, e.g., in (@isdefined floor)
-                  map(plain_argument ∘ plain_assignment, args)...)
-    isempty(globals) ? call : Expr(:block, Expr(:global, globals...), call)
+      globals = is_toplevel ? Symbol[] : collect(Symbol, Iterators.flatmap(global_names, args)),
+      call(args) = Expr(:macrocall, tojulia(op, scope), current_loc[],
+                        # An isolated name might not be a variable, e.g., in (@isdefined floor)
+                        map(plain_argument ∘ plain_assignment, args)...),
+      # Macros such as @inline and @kwdef need the definition itself
+      ast = is_toplevel || isempty(args) || !is_documented(args[end]) ?
+              call(args) :
+              let documented_ast = args[end],
+                  ast = call([args[1:end-1]; definition_of(documented_ast)])
+                op in undefining_macros ? ast : documented_macrocall(ast, documented_ast)
+              end
+    isempty(globals) ? ast : Expr(:block, Expr(:global, globals...), ast)
   end
 
 tojulia_functioncall(op, args, scope) =
@@ -900,37 +896,110 @@ tojulia_method(name, params, body, body_scope, scope) =
                        jname isa Symbol ? jname : name)))
   end
 
-function_definition(name, parameters, body, scope) =
+function_definition(name::Symbol, parameters, body, scope) =
   let (params, body, body_scope) = function_parameters(parameters, body, scope)
     check_redefinition(name, scope)
     definition(tojulia_var(name, scope), scope,
                () -> tojulia_method(name, params, body, body_scope, scope))
   end
+# Instead of a name, another signature, e.g., (def ((adder x) y) (+ x y))
+function_definition(sig, parameters, body, scope) =
+  tojulia(list(:def, sig, list(:lambda, parameters, body)), scope)
 
-tojulia(::Val{:def}, (sig, inits...), scope) =
-  let sig = unsourced(sig),
-      inits = collect(inits),
-      init = length(inits) == 1 ? inits[1] : error("Incorrect number of arguments to def")
-    if is_place(sig)
-      let val = tojulia(init, value_scope(scope)),
-          place = tojulia_var(sig, scope)
-        definition(place, scope, () -> :($place = $val))
-      end
-    elseif sig isa Cons
-      if sig.head isa Symbol # A named function definition
-        function_definition(sig.head, sig.tail, init, scope)
-      else
-        tojulia(list(:def, head(sig), list(:lambda, tail(sig), init)), scope)
-      end
-    elseif sig isa Pair # Special-casing pairs is painful
-      if sig.car isa Symbol # A named function definition
-        function_definition(sig.car, sig.cdr, init, scope)
-      else
-        tojulia(list(:def, head(sig), list(:lambda, tail(sig), init)), scope)
-      end
-    else
-      error("Unknown form $(list(:def, sig, init))")
-    end
+variable_definition(sig, init, scope) =
+  let val = tojulia(init, value_scope(scope)),
+      place = tojulia_var(sig, scope)
+    definition(place, scope, () -> :($place = $val))
+  end
+
+# The signature is a pair when it ends in a rest parameter, e.g., (def (f . args) args)
+tojulia_def(sig, init, scope) = error("Unknown form $(list(:def, sig, init))")
+tojulia_def(sig::Symbol, init, scope) = variable_definition(sig, init, scope)
+tojulia_def(sig::Union{Cons, Pair}, init, scope) =
+  is_place(sig) ?
+    variable_definition(sig, init, scope) :
+    function_definition(head(sig), tail(sig), init, scope)
+
+tojulia(::Val{:def}, (sig, forms...), scope) =
+  let (doc, inits) = doc_and_forms(forms, 1)
+    length(inits) == 1 || error("Incorrect number of arguments to def")
+    documented(doc, tojulia_def(unsourced(sig), inits[1], scope), scope)
+  end
+
+#=
+Documentation. A definition might have a string before its body, e.g., (def (f x) "Return x." x),
+that becomes a docstring of Julia. These belong to a module, so the ones of the internal
+definitions are ignored.
+=#
+
+# The documentation, if there is any, and the other forms, which must be at least n.
+doc_and_forms(forms, n) =
+  let forms = collect(Any, forms)
+    isempty(forms) ? (nothing, forms) : doc_and_forms(forms[1], forms, n)
+  end
+doc_and_forms(form, forms, n) = (nothing, forms)
+doc_and_forms(form::AbstractString, forms, n) =
+  length(forms) > n ? (form, forms[2:end]) : (nothing, forms)
+
+const doc_ref = GlobalRef(Core, Symbol("@doc"))
+
+doc_call(doc, ast) = Expr(:macrocall, doc_ref, current_loc[], doc, ast)
+
+documented(doc::Nothing, ast, scope) = ast
+documented(doc, ast, scope) =
+  let object = documentable(ast)
+    is_global(scope) && can_be_documented(object) ?
+      Expr(:block, marked(ast), doc_call(doc, object), global_name(ast)) :
+      ast
+  end
+
+#=
+The documentation comes after the definition, and only mentions its name or signature, because
+@doc does not accept all definitions, e.g., the ones inside the call of a macro such as @time, and
+does not see the signature of the ones that are declared as global. The definition has the mark of
+Core.@__doc__, so that it can also be the argument of an explicit @doc. The value is
+explicit because the one of @doc depends on the version of Julia. Thus, there are two cases:
+
+  begin definition; @doc doc object; name end
+  begin local value; value = definition; @doc doc object; value end
+=#
+marked(ast) = Expr(:block, Expr(:meta, :doc), ast)
+
+is_documented(ast) =
+  Meta.isexpr(ast, :block) && length(ast.args) in (3, 4) &&
+  Meta.isexpr(ast.args[end-1], :macrocall, 4) && ast.args[end-1].args[1] == doc_ref
+
+marked_definition(form) = form.head === :(=) ? form.args[2] : form
+definition_of(documented_ast) = marked_definition(documented_ast.args[end-2]).args[2]
+
+# What is defined: a signature or a name.
+documentable(ast) = ast
+documentable(ast::Expr) =
+  ast.head in (:(=), :const, :global, :abstract, :(<:), :(::)) ? documentable(ast.args[1]) :
+  ast.head === :struct ? documentable(ast.args[2]) :
+  ast
+
+# The others are, e.g., the fields of an object.
+can_be_documented(object) = object isa Symbol || Meta.isexpr(object, (:call, :where))
+
+# Applies the function to the definition, preserving its documentation.
+map_definition(f, ast) =
+  is_documented(ast) ?
+    let (declarations..., form, doc, value) = ast.args,
+        definition = marked(f(definition_of(ast)))
+      Expr(:block, declarations..., form.head === :(=) ? :($value = $definition) : definition, doc, value)
+    end :
+    f(ast)
+
+# The value is the one of the macro call, e.g., the time, in @elapsed, except when Julia does not
+# allow the definition to be the value of a variable.
+documented_macrocall(ast, documented_ast) =
+  let doc = documented_ast.args[end-1],
+      name = documented_ast.args[end],
+      value = gensym(:value)
+    definition_of(documented_ast).head in (:const, :struct, :abstract) ?
+      Expr(:block, marked(ast), doc, name) :
+      Expr(:block, Expr(:local, value), :($value = $(marked(ast))), doc, value)
   end
 
 # To support define-values. Similar to def, but for several names.
@@ -946,10 +1015,9 @@ tojulia(::Val{:var"def-values"}, (places, expr), scope) =
       Expr(:block, Expr(:local, undeclared...), ast)
   end
 
-tojulia(::Val{:defconst}, expr, scope) =
-  let ast = tojulia(Val(:def), expr, scope)
-    Expr(:const, ast.head === :global ? ast : plain_argument(ast))
-  end
+tojulia(::Val{:defconst}, args, scope) =
+  map_definition(ast -> Expr(:const, ast.head === :global ? ast : plain_argument(ast)),
+                 tojulia(Val(:def), args, scope))
 
 tojulia(::Val{:var"module-def"}, (mod, sig, body...), scope) =
   let (name, parameters) = (sig.head, sig.tail),
@@ -970,8 +1038,9 @@ tojulia(::Val{:if}, args, scope) =
 
 # Abstract types
 tojulia(::Val{:type}, (name, supers...), scope) =
-  let (jname, super) = type_data(name, collect(supers), scope)
-    :(abstract type $jname <: $super end)
+  let (doc, supers) = doc_and_forms(supers, 0),
+      (jname, super) = type_data(name, supers, scope)
+    documented(doc, :(abstract type $jname <: $super end), scope)
   end
 
 # The supertype might be in a list with the name, as in struct, or after the name.
@@ -1005,16 +1074,14 @@ struct_field(slot, scope) =
       syntax_error("$slot is not a field")
   end
 
-tojulia(::Val{:struct}, (name_super, slots...), scope) =
-  let (jname, super, slots) = struct_data(name_super, slots, scope)
-    Expr(:struct, false, Expr(:<:, jname, super), located_block(slots))
-  end
+tojulia(::Val{:struct}, args, scope) = tojulia_struct(false, args, scope)
+tojulia(::Val{:var"mutable-struct"}, args, scope) = tojulia_struct(true, args, scope)
 
-tojulia(::Val{:var"mutable-struct"}, (name_super, slots...), scope) =
-  let (jname, super, slots) = struct_data(name_super, slots, scope)
-    Expr(:struct, true, Expr(:<:, jname, super), located_block(slots))
+tojulia_struct(is_mutable, (name_super, slots...), scope) =
+  let (doc, slots) = doc_and_forms(slots, 0),
+      (jname, super, fields) = struct_data(name_super, slots, scope)
+    documented(doc, Expr(:struct, is_mutable, Expr(:<:, jname, super), located_block(fields)), scope)
   end
-
 
 ####################################################################
 #=
@@ -1050,41 +1117,44 @@ find_or_create_JiL_scope(mod) =
       scope
   end
 
-tojulia(::Val{:macro}, (name, params, body...), scope) =
-  let jname = tojulia_var(name, scope),
-      uniquejname = Symbol(jname, gensym()),
-      macroname = Symbol("@", uniquejname),
-      (juparams, body, body_scope) = function_parameters(params, body_form(:macro, body), scope),
-#      mbody = :($tojulia_toplevel($(tojulia(body, scope)), __module__)),
-#      newmacro = :(macro $(uniquejname)($(juparams...))
-      mbody = :($with_loc(() -> $tojulia_expansion($(tojulia(body, body_scope)), __scope__), __source__)),
-      newmacro = :(macro $(uniquejname)(__scope__, $(juparams...))
-         esc($mbody)
-      end)
-    debug_lisp_to_julia && println(" => ", newmacro)
+tojulia(::Val{:macro}, (name, params, forms...), scope) =
+  let (doc, forms) = doc_and_forms(forms, 1),
+      (juparams, body, body_scope) = function_parameters(params, body_form(:macro, forms), scope),
+      jname = tojulia_var(name, scope),
+      (macroname, newmacro) = julia_macro(jname, juparams, tojulia(body, body_scope))
     check_redefinition(name, scope)
-    add_binding!(name, JiLMacro(macroname, scope, params, body), scope)
-    #println("Lifting $newmacro to scope $scope")
-    lift_macro!(newmacro, jname, macroname, scope)
+    add_binding!(name, JiLMacro(top_scope(scope).mod, macroname, params, body), scope)
+    lift_macro!(newmacro, jname, macroname, doc, scope)
     nothing
   end
 
-lift_macro!(newmacro, name, macroname, scope) = begin
+# The name and the definition of the Julia macro that implements a JiL macro. The name is
+# unique because there might be several macros with the same name, e.g., in different scopes.
+julia_macro(name, params, expansion) =
+  let uniquename = Symbol(name, gensym()),
+      expansion = :($with_loc(() -> $tojulia_expansion($expansion, __scope__), __source__)),
+      newmacro = :(macro $(uniquename)(__scope__, $(params...))
+         esc($expansion)
+      end)
+    debug_lisp_to_julia[] && println(" => ", newmacro)
+    Symbol("@", uniquename), newmacro
+  end
+
+lift_macro!(newmacro, name, macroname, doc, scope) = begin
   lift!(newmacro, scope)
-  # Original name, to be used for exports. It always waits for the end of the conversion of
+  # Original name, to be used for exports. It is not constant because it might be defined again
+  # as something else. It always waits for the end of the conversion of
   # the toplevel form, because the module would keep the name if the conversion failed.
-  is_global(scope) && lift!(:($name = $macroname), top_scope(scope))
+  if is_global(scope)
+    lift!(:($name = $macroname), top_scope(scope))
+    isnothing(doc) || lift!(doc_call(doc, name), top_scope(scope))
+  end
 end
 
 # Whether the definitions in the scope go to the module.
 is_global(scope) = true
 is_global(scope::LocalScope) = false
 is_global(scope::MacroScope) = is_global(scope.parent)
-
-#=
-tojulia_macrocall(name, jilmacro, args, scope) =
-  Expr(:macrocall, name, LineNumberNode(1, :JiL), tojulia_vector(args, scope)...)
-=#
 
 #=
 As discussed previously, this does not address the case that, in general, JiL macro
@@ -1108,7 +1178,7 @@ Another alternative is to use Main.
 # The macro is identified by the module where it was defined because its name might
 # not be visible or might have other meanings in the module that is using it.
 tojil_macrocall(jilmacro, args, scope::ModuleScope) =
-  Expr(:macrocall, GlobalRef(top_scope(jilmacro.scope).mod, jilmacro.name), current_loc[], scope, args...)
+  Expr(:macrocall, GlobalRef(jilmacro.mod, jilmacro.name), current_loc[], scope, args...)
 
 #=
 When it is not at toplevel, the macro is immediately expanded, because the forms after
@@ -1117,7 +1187,7 @@ the latest world, the first one where it exists if it was defined in the same fo
 =#
 tojil_macrocall(jilmacro, args, scope) = begin
   eval_lifted!(scope) # The macro might be one of the lifted forms.
-  let macro_function = Base.invokelatest(getglobal, top_scope(jilmacro.scope).mod, jilmacro.name)
+  let macro_function = Base.invokelatest(getglobal, jilmacro.mod, jilmacro.name)
     with_load_error(current_loc[]) do
       unescaped(Base.invokelatest(macro_function, current_loc[], top_scope(scope).mod, scope, args...))
     end
@@ -1158,34 +1228,25 @@ On the other hand, if we decide to implement JiL macros differently, we will hav
 to change the macro-expansion, so it makes sense to have native support for it.
 =#
 
-clean_expr!(ex) = begin
-  if ex isa Expr
-    if ex.head === :block || ex.head === :quote
-      filter!(ex.args) do x
-          isa(x, Expr) && x.head === :line && return false
-          isa(x, LineNumberNode) && return false
-          return true
-      end
-    end
-    for subex in ex.args
-      subex isa Expr && clean_expr!(subex)
-    end
-    for (i, subex) in enumerate(ex.args)
-      if subex isa Expr && subex.head === :block && length(subex.args) == 1
-        ex.args[i] = subex.args[1]
-      end
-    end
-  elseif ex isa Core.CodeInfo
-      ex.debuginfo = Core.DebugInfo(ex.debuginfo.def) # TODO: filter partially, but keep edges
+# The same code without line numbers and without the blocks that only have one form.
+clean_expr(form) = form
+clean_expr(ast::Expr) =
+  let is_line(form) = form isa LineNumberNode,
+      args = map(clean_expr, ast.head in (:block, :quote) ? filter(!is_line, ast.args) : ast.args)
+    Expr(ast.head, map(unwrapped_block, args)...)
   end
-  return ex
-end
+
+unwrapped_block(form) = Meta.isexpr(form, :block, 1) ? form.args[1] : form
 
 tojulia(::Val{:macroexpand}, (form, ), scope) =
-  :(JiL.clean_expr!(@macroexpand($(tojulia_toplevel(form, scope)))))
+  expansion_call("@macroexpand", form, scope)
 
 tojulia(::Val{:macroexpand1}, (form, ), scope) =
-  :(JiL.clean_expr!(@macroexpand1($(tojulia_toplevel(form, scope)))))
+  expansion_call("@macroexpand1", form, scope)
+
+expansion_call(expander, form, scope) =
+  Expr(:call, clean_expr_ref,
+       Expr(:macrocall, GlobalRef(Base, Symbol(expander)), current_loc[], tojulia_toplevel(form, scope)))
 
 ###########################################
 
@@ -1200,17 +1261,14 @@ tojulia(::Val{:macrolet}, (binds, body...), scope) =
 ####################################################################
 # Symbol Macros
 
-tojulia(::Val{:var"symbol-macro"}, (name, body), scope) =
-  let jname = tojulia_var(name, scope),
-      uniquejname = Symbol(jname, gensym()),
-      macroname = Symbol("@", uniquejname),
-      newmacro = :(macro $(uniquejname)(__scope__)
-         esc($with_loc(() -> $tojulia_expansion($(tojulia(list(:quote, body), scope)), __scope__), __source__))
-      end)
-    #debug_lisp_to_julia && println(" => ", newmacro)
-    add_binding!(name, JiLSymbolMacro(macroname, scope, body), scope)
-    lift_macro!(newmacro, jname, macroname, scope)
-    is_global(scope) ? macroname : nothing
+tojulia(::Val{:var"symbol-macro"}, (name, forms...), scope) =
+  let (doc, bodies) = doc_and_forms(forms, 1),
+      (body,) = checked_args(:var"symbol-macro", bodies, 1),
+      jname = tojulia_var(name, scope),
+      (macroname, newmacro) = julia_macro(jname, (), tojulia(list(:quote, body), scope))
+    add_binding!(name, JiLSymbolMacro(top_scope(scope).mod, macroname, body), scope)
+    lift_macro!(newmacro, jname, macroname, doc, scope)
+    nothing
   end
 
 #=
@@ -1227,11 +1285,14 @@ tojulia(::Val{:var"symbol-macrolet"}, (binds, body...), scope) =
 
 
 # Globals
-tojulia(::Val{:global}, (form, ), scope) = 
-  let ast = form isa Symbol ?
-              tojulia_var(form, scope) :
-              plain_assignment(tojulia(form, global_form_scope(scope))),
-      name = global_name(ast),
+tojulia(::Val{:global}, (form, ), scope) =
+  map_definition(ast -> tojulia_global(ast, scope),
+                 form isa Symbol ?
+                   tojulia_var(form, scope) :
+                   plain_assignment(tojulia(form, global_form_scope(scope))))
+
+tojulia_global(ast, scope) =
+  let name = global_name(ast),
       topscope = top_scope(scope)
     # A mere declaration must not replace, e.g., an existing macro.
     if name isa Symbol && (ast isa Expr || isnothing(get_binding(name, topscope)))
@@ -1255,6 +1316,7 @@ global_name(ast::Expr) =
 # The names declared by a global, which are several when it comes from define-values.
 global_names(ast) = ()
 global_names(ast::Expr) =
+  is_documented(ast) ? global_names(definition_of(ast)) :
   ast.head === :global ?
     let form = ast.args[1]
       Meta.isexpr(form, :(=)) && Meta.isexpr(form.args[1], :tuple) ?
@@ -1296,16 +1358,19 @@ tojulia(::Val{:let}, forms, scope) =
   forms[1] isa Symbol ? # Named let
     tojulia_named_let(forms, scope) :
     let (binds, body...) = forms,
-        names = [tojulia_var(head(bind), scope) for bind in binds],
-        inits = [tojulia(head(tail(bind)), scope) for bind in binds],
+        (names, inits) = tojulia_bindings(binds, scope),
         scope = new_local_scope(names, scope)
       Expr(:let, simultaneous_assignment(names, inits), located_block(tojulia_body(body, scope)))
     end
 
+# The places and the initial values.
+tojulia_bindings(binds, scope) =
+  [tojulia_var(head(bind), scope) for bind in binds],
+  [tojulia(head(tail(bind)), scope) for bind in binds]
+
 tojulia_named_let((name, bindings, body...), scope) =
   let name = tojulia_var(name, scope),
-      names = [tojulia_var(head(binding), scope) for binding in bindings],
-      inits = [tojulia(head(tail(binding)), scope) for binding in bindings],
+      (names, inits) = tojulia_bindings(bindings, scope),
       scope = new_local_scope(names, new_local_scope([name], scope)),
       body = Expr(:block, tojulia_body(body, scope)...),
       # A variable with the same name makes the loop inaccessible.

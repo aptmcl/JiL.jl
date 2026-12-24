@@ -6,6 +6,11 @@ in the Boot files.
 # Exact numbers
 
 # The same number that the reader gives to the prefix #e.
+"""
+    exact(x)
+
+Return the integer or the fraction with the same value as the number `x`, e.g., `3//2` for `1.5`.
+"""
 exact(x::Union{Integer, Rational}) = x
 exact(x::Number) = Int(x)
 exact(x::AbstractFloat) =
@@ -21,6 +26,11 @@ methods in Base, including the ones that the user adds.
 floor(x::Real) = to_integer(Base.floor, x)
 round(x::Real) = to_integer(Base.round, x)
 truncate(x::Real) = to_integer(trunc, x)
+"""
+    ceiling(x)
+
+Return the smallest integer that is not less than the number `x`. It is an integer even when `x` is a float.
+"""
 ceiling(x) = to_integer(ceil, x)
 
 # In Scheme, the tolerance is not a keyword argument.

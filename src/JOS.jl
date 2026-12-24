@@ -2,7 +2,7 @@
 mutable struct Instance
   class::Union{Missing,Instance} # missing only while the first class is being created
   const applicable::Bool
-  func::Any
+  func::Any # might be replaced by any other function
   const slots::Vector{Any}
 end
 (inst::Instance)(@nospecialize(args...)) = getfield(inst, :func)(args...)
@@ -14,8 +14,23 @@ Base.propertynames(inst::Instance, private::Bool=false) = Tuple(class_slots(clas
 
 _instance_ref(o, f) = getfield(o, :slots)[f]
 _instance_set!(o, f, n) = getfield(o, :slots)[f] = n
+"""
+    is_instance(o)
+
+Return whether `o` is an instance of a class of the object system.
+"""
 is_instance(o) = o isa Instance
+"""
+    instance_class(o)
+
+Return the class of the instance `o`. For any value, use [`class_of`](@ref).
+"""
 instance_class(o) = getfield(o, :class)::Instance
+"""
+    instance_slots(o)
+
+Return the vector with the values of all slots of the instance `o`, in the order of [`class_slots`](@ref).
+"""
 instance_slots(o) = getfield(o, :slots)
 set_instance_class_to_self!(c) = setfield!(c, :class, c)
 set_instance_proc!(o, f) = 
@@ -48,22 +63,51 @@ Note that this implementation of class-of assumes the name of a the
 primitive classes that are set up later.
 =#
 
+"""
+    class_of(x)
+
+Return the class of `x`, which is [`Top`](@ref) for the values that do not belong to the object system.
+"""
 class_of(x) = Top
 class_of(x::Instance) = instance_class(x)
 
+"""
+    depth_first_cpl(class)
+
+Return the class followed by all its superclasses, depth first and with repetitions.
+
+This is one of the ways of implementing [`compute_cpl`](@ref).
+"""
 depth_first_cpl(class) =
   [class, foldl(vcat, map(depth_first_cpl, class_direct_superclasses(class)), init=[])...]
 
+"""
+    flavors_cpl(class)
+
+Return the class followed by its superclasses, depth first, keeping only the first occurrence of each one,
+as in the Flavors system.
+"""
 flavors_cpl(class) = 
   let base_cpl = [Object, Top]
     vcat(unique(filter(!in(base_cpl), depth_first_cpl(class))), base_cpl)
   end
 
+"""
+    loops_cpl(class)
+
+Return the class followed by its superclasses, depth first, keeping only the last occurrence of each one,
+as in the Loops system.
+"""
 loops_cpl(class) = 
   let base_cpl = [Object, Top]
     vcat(reverse(unique(reverse(filter(!in(base_cpl), depth_first_cpl(class))))), base_cpl)
   end
 
+"""
+    breath_first_cpl(class)
+
+Return the class followed by its superclasses, breadth first and without repetitions.
+"""
 breath_first_cpl(class) = 
   let loop(sups, so_far) =
     sups == [] ?
@@ -87,6 +131,17 @@ until everything that the real one needs is available.
 =#
 const bootstrapping = Ref(true)
 
+"""
+    new(class; slot=value...)
+
+Create an instance of the class, whose slots have the given values or else the ones of their initforms.
+
+# Example
+```julia
+@defclass(Point, [], [x=0, y=0])
+new(Point, x=1).x # 1
+```
+"""
 new(class; initargs...) =
   bootstrapping[] ?
     bootstrap_new(class; initargs...) :
@@ -133,18 +188,35 @@ way the new slot access protocol works, with no generic call in line,
 they can be defined up front like this.  Cool eh?
 =#
 
+"""
+    slot_ref(object, slot_name)
+
+Return the value of the slot of the object. The usual syntax is `object.slot_name`.
+"""
 slot_ref(object, slot_name) = 
   let info = lookup_slot_info(class_of(object), slot_name),
       getter = info[1]
     getter(object)
   end
 
+"""
+    slot_set!(object, slot_name, new_value)
+
+Change the value of the slot of the object. The usual syntax is `object.slot_name = new_value`.
+"""
 slot_set!(object, slot_name, new_value) =
   let info = lookup_slot_info(class_of(object), slot_name),
       setter = info[2]
     setter(object, new_value)
   end
 
+"""
+    lookup_slot_info(class, slot_name)
+
+Return the functions that read and change the slot in the instances of the class.
+
+These were computed by [`compute_getter_and_setter`](@ref).
+"""
 lookup_slot_info(class, slot_name) = 
   let getters_and_setters = 
         (class === Class || class === Callable) ?
@@ -168,20 +240,79 @@ class metaobjects, the definitions for them come here, before the
 actual class definitions, which are coming up right afterwards.
 =#
 
+"""
+    class_name(class)
+
+Return the name of the class.
+"""
 class_name(class) = slot_ref(class, :name)
+"""
+    class_direct_slots(class)
+
+Return the names of the slots that the definition of the class declares.
+"""
 class_direct_slots(class) = slot_ref(class, :direct_slots)
+"""
+    class_slots(class)
+
+Return the names of all slots of the instances of the class, including the inherited ones.
+"""
 class_slots(class) = slot_ref(class, :slots)
+"""
+    class_direct_initializers(class)
+
+Return the functions that compute the initial values of the [`class_direct_slots`](@ref).
+"""
 class_direct_initializers(class) = slot_ref(class, :direct_initializers)
+"""
+    class_initializers(class)
+
+Return the functions that compute the initial values of the [`class_slots`](@ref).
+"""
 class_initializers(class) = slot_ref(class, :initializers)
+"""
+    class_direct_superclasses(class)
+
+Return the superclasses that the definition of the class declares.
+"""
 class_direct_superclasses(class) = slot_ref(class, :direct_superclasses)
+"""
+    class_cpl(class)
+
+Return the class precedence list: the class and all its superclasses, from the most specific to the least specific one.
+"""
 class_cpl(class) = slot_ref(class, :cpl)
+"""
+    generic_methods(generic)
+
+Return the methods of the generic function.
+"""
 generic_methods(generic) = slot_ref(generic, :methods)
+"""
+    method_specializers(method)
+
+Return the classes of the parameters of the method.
+"""
 method_specializers(method) = slot_ref(method, :specializers)
+"""
+    method_procedure(method)
+
+Return the function that implements the method, whose first parameter is `call_next_method`.
+"""
 method_procedure(method) = slot_ref(method, :procedure)
+"""
+    method_role(method)
+
+Return the role of the method: `:before`, `:primary` or `:after`.
+"""
 method_role(method) = slot_ref(method, :role)
 
+"""
+    is_instance_of(x, class)
+
+Return whether the class of `x` is the given class or one of its subclasses.
+"""
 is_instance_of(arg, c) = c in class_cpl(class_of(arg))
-isapplicable(c, arg) = is_instance_of(arg, c)
 is_class(x) = is_instance(x) && is_instance_of(x, Class)
 is_generic(x) = is_instance(x) && is_instance_of(x, GenericFunction)
 
@@ -227,11 +358,20 @@ const the_slots_of_a_class = [
 
 const getters_and_setters_for_class = slot_table(the_slots_of_a_class, slot_getter_and_setter)
 
+"""
+The class of all classes. A subclass can be the `metaclass` of other classes (see [`@defclass`](@ref)).
+"""
 const Class = _allocate_instance(missing, length(the_slots_of_a_class))
 set_instance_class_to_self!(Class)
 
 
+"""
+The class of all values, including the ones that do not belong to the object system.
+"""
 const Top = new(Class, direct_superclasses=[], direct_slots=[], name=:Top)
+"""
+The class of all instances. It is a superclass of all classes except [`Top`](@ref).
+"""
 const Object = new(Class, direct_superclasses=[Top], direct_slots=[], name=:Object)
 
 #=
@@ -252,16 +392,51 @@ slot_set!(Class, :getters_and_setters, getters_and_setters_for_class)
 bootstrap_class(name, metaclass, supers, slots) =
   new(metaclass, direct_superclasses=supers, direct_slots=slots, name=name)
 
+"""
+The class of the classes of callable instances. See [`Callable`](@ref).
+"""
 const ProcedureClass = bootstrap_class(:ProcedureClass, Class, [Class], [:name])
+"""
+The class of the classes whose instances can be called, such as [`GenericFunction`](@ref).
+"""
 const Callable = bootstrap_class(:Callable, Class, [ProcedureClass], [:name])
+"""
+The class of the generic functions, whose slots are `name` and `methods`.
+"""
 const GenericFunction = bootstrap_class(:GenericFunction, Callable, [Object], [:name, :methods])
+"""
+The class of the methods, whose slots are `specializers`, `procedure`, `generic_function` and `role`.
+"""
 const MultiMethod = bootstrap_class(:MultiMethod, Callable, [Object], [:specializers, :procedure, :generic_function, :role])
 
 #=
 These are the convenient syntax we expose to the base-level user.
 =#
+"""
+    new_class(name, direct_superclasses, direct_slots)
+
+Create a class, without assigning it to a variable. The slots are symbols.
+"""
 new_class(name, direct_superclasses, direct_slots) = new(Class, direct_superclasses=direct_superclasses, direct_slots=direct_slots, name=name)
+"""
+    new_generic(name)
+
+Create a generic function without methods, without assigning it to a variable.
+"""
 new_generic(name) = new(GenericFunction, name=name)
+"""
+    new_method(specializers, procedure, role=:primary)
+
+Create a method that is not in a generic function yet (see [`add_method!`](@ref)).
+
+The `procedure` receives `call_next_method` before the arguments. The parameters without a specializer
+accept any value.
+
+# Example
+```julia
+add_method!(area, new_method([Circle], (call_next_method, c) -> 3.14*c.radius^2))
+```
+"""
 new_method(specializers, procedure, role=:primary) =
   new(MultiMethod, specializers=pad_specializers(specializers, procedure), procedure=procedure, role=role)
 
@@ -292,31 +467,96 @@ max_arguments(method) =
 #=
 The initialization protocol
 =#
+"""
+    initialize(instance, initargs)
+
+Give the slots of a new instance the values of the arguments of [`new`](@ref).
+
+Methods for other classes should start with `call_next_method()`.
+"""
 const initialize = new_generic(:initialize)
 
 #=
 The instance structure protocol.
 =#
+"""
+    allocate_instance(class)
+
+Create an instance of the class whose slots have the values of their initforms.
+
+This is the first step of [`new`](@ref). The other is [`initialize`](@ref).
+"""
 const allocate_instance = new_generic(:allocate_instance)
+"""
+    compute_getter_and_setter(class, slot, index)
+
+Compute the functions that read and change the slot in the instances of the class.
+
+The value of the slot is in the [`instance_slots`](@ref) at the index. The functions are called with the
+instance and, to change the slot, the new value.
+"""
 const compute_getter_and_setter = new_generic(:compute_getter_and_setter)
 
 #=
 The class initialization protocol.
 =#
+"""
+    compute_cpl(class)
+
+Compute the class precedence list of a new class. By default, it is the C3 linearization.
+"""
 const compute_cpl = new_generic(:compute_cpl)
+"""
+    compute_slots(class)
+
+Compute the names of all slots of the instances of a new class, including the inherited ones.
+"""
 const compute_slots = new_generic(:compute_slots)
+"""
+    compute_initializers(class)
+
+Compute the functions that give the initial value of each slot of a new class.
+"""
 const compute_initializers = new_generic(:compute_initializers)
 
 #=
 The generic invocation protocol.
 =#
+"""
+    compute_apply_generic(generic)
+
+Compute the function that is called when the generic function is called.
+"""
 const compute_apply_generic = new_generic(:compute_apply_generic)
+"""
+    compute_methods(generic)
+
+Compute the function that, given a tuple of arguments, returns the applicable methods, starting with the
+most specific one.
+"""
 const compute_methods = new_generic(:compute_methods)
+"""
+    compute_is_method_more_specific(generic)
+
+Compute the function that, given two methods and a tuple of arguments, returns whether the first method
+is more specific than the second one.
+"""
 const compute_is_method_more_specific = new_generic(:compute_is_method_more_specific)
+"""
+    compute_apply_methods(generic)
+
+Compute the function that, given the applicable methods and a tuple of arguments, calls the methods.
+"""
 const compute_apply_methods = new_generic(:compute_apply_methods)
 
 const no_applicable_method = new_generic(:no_applicable_method)
 
+"""
+    add_method!(generic, method)
+
+Add the method to the generic function, replacing the one with the same role, classes and maximum number
+of arguments, if there is one.
+"""
 add_method!(generic, method) = begin
   is_generic(generic) ||
     error("Cannot add a method to $(describe(generic)), as it is not a generic function.")
@@ -385,9 +625,9 @@ protocol_default(generic) =
 # Each method that is added to the invocation protocol might change the behaviour of all generics.
 const protocol_version = Threads.Atomic{Int}(0)
 
-struct MethodSelector
+struct MethodSelector{F}
   generic::Instance
-  is_more_specific::Any
+  is_more_specific::F
 end
 
 # The number of arguments also matters, hence the test with a dummy call_next_method.
@@ -476,9 +716,9 @@ struct DispatchTable
   effective_methods::EffectiveMethods
 end
 
-mutable struct Dispatch
+mutable struct Dispatch{F}
   const generic::Instance
-  const methods_getter::Any # calling generic_methods would take longer than the rest of the dispatch
+  const methods_getter::F # calling generic_methods would take longer than the rest of the dispatch
   @atomic table::DispatchTable
 end
 
@@ -700,7 +940,13 @@ escaped_names(form::Expr, name) =
 check_combination(comb) =
   without_escape(comb) === :standard || error("The method combination $comb is not supported.")
 
-# The generic function that has the given name, creating it if needed.
+"""
+    @generic_function name
+
+Return the generic function that the module already has with that name or a new one.
+
+This is only used by the expansion of the JiL macro `defgeneric`.
+"""
 macro generic_function(name, comb=:standard)
   check_combination(comb)
   apply_to_binding(generic_to_define, __module__, plain_argument(name))
@@ -891,6 +1137,16 @@ turn on the real MAKE.
 =#
 bootstrapping[] = false
 
+"""
+    print_object(object, io)
+
+Print the object. To change how the instances of a class are printed, define a method for it.
+
+# Example
+```julia
+@defmethod print_object(c::Circle, io) = print(io, "a circle")
+```
+"""
 const print_object = new_generic(:print_object)
 @defmethod print_object(top::Top, io) =
   print(io, "<>")
@@ -1042,12 +1298,11 @@ export
   method_procedure, 
   method_role,
   Class, Top, Object, ProcedureClass,  Callable, GenericFunction, MultiMethod,
-  new_class, new_generic, new_method, add_method!, set_instance_proc!,
+  new_class, new_generic, new_method, add_method!,
   compute_apply_generic,
   compute_methods,
   compute_is_method_more_specific,
   compute_apply_methods,
-  isapplicable,
   is_instance_of,
   initialize,
   allocate_instance,

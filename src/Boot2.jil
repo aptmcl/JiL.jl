@@ -1,17 +1,20 @@
 #lang:jil
 
-;;(macro cond clauses
-;;  (if (null? clauses)
-;;    'false
-;;    `(if ,(if (eq? (caar clauses) 'else) 'true (caar clauses))
-;;        (begin ,@(cdar clauses))
-;;        (cond ,@(cdr clauses)))))
-
-;;Redefined to fully support Scheme's cond:
+;;Boot1.jil already defined cond, but without this support for all of Scheme's cond:
 
 ;;The macros of JiL expand to %cond because the user might import another cond, e.g.,
 ;;from LinearAlgebra.
 (macro cond clauses
+  "Evaluate the body of the first clause whose test is true, or return `false` if there is none.
+
+Each clause is `(test form...)`, where the test of the last one might be `else`. In `(test => f)`, the
+function `f` is called with the value of the test, which only needs to be different from `false`.
+
+```
+(cond ((> x 0) 1)
+      ((< x 0) -1)
+      (else 0))
+```"
   `(%cond ,@clauses))
 
 (macro %cond clauses
@@ -40,6 +43,16 @@
                (%cond ,@rest))))))))
 
 (macro case (key . clauses)
+  "Evaluate the body of the clause that has the value of `key`, or return `false` if there is none.
+
+Each clause is `((datum...) form...)`, where the list of data of the last one might be replaced by `else`.
+In `((datum...) => f)`, the function `f` is called with the value of `key`.
+
+```
+(case (* 2 3)
+  ((2 3 5 7) 'prime)
+  ((1 4 6 8 9) 'composite))
+```"
   (let ((val (gensym)))
     `(let ((,val ,key))
        (%cond ,@(map (lambda (clause)
@@ -53,30 +66,50 @@
                     clauses)))))
 
 (macro when (test . body)
+  "Evaluate the body when the test is true, or return `false` otherwise."
   `(if ,test
      (begin
        ,@body)
      false))
 
 (macro unless (test . body)
+  "Evaluate the body when the test is false, or return `false` otherwise."
   `(if ,test
      false
      (begin
        ,@body)))
 
 ;;The variables are internal definitions, so all inits can refer to them and they can have types.
-(macro letrec (bindings . body)
+(def (letrec-expansion bindings body)
   `(let ()
      ,@(map (lambda (binding) `(def ,(car binding) ,(cadr binding))) bindings)
      (let () ,@body))) ;;The inits cannot see the definitions in the body
 
-;;letrec* is identical to letrec but forces sequential binding, while in letrec that order is not specified.
+(macro letrec (bindings . body)
+  "Evaluate the body with variables whose initial values can refer to all variables, e.g., in recursive functions.
+
+```
+(letrec ((is-even (lambda (n) (or (= n 0) (is-odd (- n 1)))))
+         (is-odd (lambda (n) (and (> n 0) (is-even (- n 1))))))
+  (is-even 88)) ; true
+```"
+  (letrec-expansion bindings body))
+
+;;In Scheme, the order in which letrec computes the values is not specified, so this one is also valid there.
 (macro letrec* (bindings . body)
-  `(let ()
-     ,@(map (lambda (binding) `(def ,(car binding) ,(cadr binding))) bindings)
-     (let () ,@body)))
+  "Evaluate the body just like `letrec`, computing the initial values in order."
+  (letrec-expansion bindings body))
 
 (macro do (bindings test&result . body)
+  "Iterate until the test is true and, then, return the value of the last form after the test.
+
+Each binding is `(variable init step)`, where the optional step computes the value for the next iteration.
+
+```
+(do ((i 0 (+ i 1))
+     (sum 0 (+ sum i)))
+    ((= i 5) sum)) ; 10
+```"
   (let ((vars (map car bindings))
         (inits (map cadr bindings))
         (steps (map (lambda (b) (if (empty? (cddr b)) (car b) (caddr b))) bindings))
@@ -97,6 +130,13 @@
     form
     `(begin ,form ,@extra-forms)))
 
+;;The list with the documentation, which might be empty, and the body as a single form. As in
+;;Lisp, a string is the documentation when it is not the only form.
+(def (split-documentation form extra-forms)
+  (if (and (string? form) (not (null? extra-forms)))
+    (list (list form) (maybe-wrap-in-begin (car extra-forms) (cdr extra-forms)))
+    (list '() (maybe-wrap-in-begin form extra-forms))))
+
 (def (param-name param)
   (if (pair? param) ;;(:: name type)
     (cadr param)
@@ -113,22 +153,40 @@
            body))))
 
 (macro define (sig form (... extra-forms))
-  (let ((body (maybe-wrap-in-begin form (as-list extra-forms))))
+  "Define a variable, as in `(define x 1)`, or a function, as in `(define (f x) ...)`.
+
+The rest parameter, as in `(define (f x . rest) ...)`, is a list. Just like in `def`, the definition is
+local when it is inside a function, `let`, etc, and it might be documented by a string before the body."
+  (let (((doc body) (split-documentation form (as-list extra-forms))))
      (if (symbol? sig)
-       `(def ,sig ,body)
+       `(def ,sig ,@doc ,body)
        (let ((name (car sig))
              (params (as-list (cdr sig))))
          `(def (,name ,@params)
+            ,@doc
             ,(maybe-convert-last-to-list params body))))))
 
 (macro defmacro (sig form (... extra-forms))
+  "Define a macro, as in `(defmacro (name parameters...) body...)`.
+
+The body computes the form that replaces each call. The rest parameter, as in `(name x . rest)`, is a list.
+
+```
+(defmacro (swap! x y)
+  (let ((temp (gensym)))
+    `(let ((,temp ,x))
+       (set! ,x ,y)
+       (set! ,y ,temp))))
+```"
     (let ((name (car sig))
           (params (as-list (cdr sig)))
-          (body (maybe-wrap-in-begin form (as-list extra-forms))))
+          ((doc body) (split-documentation form (as-list extra-forms))))
       `(macro ,name ,params
+         ,@doc
          ,(maybe-convert-last-to-list params body))))
 
 (def (apply f args)
+  "Call the function `f` with the elements of the list `args` as arguments, e.g., `(apply + '(1 2 3))` is `6`."
   ((variadic f) (... args)))
 
 ;; The macros of JiL are not exported because they are available in all JiL code.
@@ -138,23 +196,35 @@
 (export promise make-promise promise? force)
 
 (mutable-struct promise
-  function 
-  cached?
+  "A computation that only happens when it is needed. See `delay` and [`force`](@ref)."
+  function ;;missing after computing the value
+  (:: cached? Bool)
   cached-value)
 
-(def (promise? val) (isa val promise))
+(def (promise? val)
+  "Return whether `val` is a promise, e.g., the value of `delay`."
+  (isa val promise))
 
 (def (make-promise val) 
+  "Return a promise that already has the value `val`, unless `val` is a promise, which is returned as it is."
   (if (promise? val)
     val
     (promise (lambda () nothing) true val)))
 
 (macro delay (expr)
+  "Return a promise that evaluates the expression when it is first forced."
   `(promise (lambda () ,expr)
             false
             missing))
 
 (def (force val)
+  "Return the value of the promise `val`, computing it if needed. Any other value is returned as it is.
+
+```
+(define p (delay (begin (println \"computing\") (+ 1 2))))
+(force p) ; prints computing and returns 3
+(force p) ; just returns 3
+```"
   (if (promise? val)
     (if (getfield val 'cached?)
       (getfield val 'cached-value)
@@ -167,6 +237,7 @@
 
 ;; WARN: Non-tail-call version
 (macro delay-force (expr)
+  "Return a promise whose value is the one of the promise computed by the expression."
   `(delay (force ,expr)))
 
 
@@ -176,10 +247,13 @@
 (def (values (... args)) (tuple (... args)))
 
 (macro define-values (vars expr)
+  "Define several variables with the values of the expression, as in `(define-values (q r) (floor/ 7 2))`."
   `(def-values ,vars ,expr))
 
 (export equal?)
 (def (equal? x y)
+  "Return whether `x` and `y` have the same structure: lists, vectors and strings are compared element by
+element, and the elements with `eqv?`."
   ;; Containers must be compared element by element: eqv? ignores exactness inside them
   (cond ((eq? x y))
         ((and (pair? x) (pair? y))
@@ -197,62 +271,23 @@
               (all (lambda (xy) (equal? (first xy) (last xy))) (zip x y))))
         (else (eqv? x y))))
 
-;;;; case-lambda       
-;;(macro (case-lambda . choices)
-;;  `(lambda args
-;;     (case (length args)
-;;       ,@(map (lambda (choice)
-;;		            (if (or (symbol? (car choice))
-;;		            	(negative? (length (car choice))))
-;;		                `(else (apply (lambda ,(car choice) ,@(cdr choice)) args))
-;;		                `((,(length (car choice))) 
-;;		                  (apply (lambda ,(car choice) ,@(cdr choice)) args))))
-;;	            choices))))
-;;
-;; records
-;;(define-macro (define-record-type type make ? . fields)
-;;  (let ((obj (gensym))
-;;	      (typ (gensym))
-;;      	(args (map (lambda (field)
-;;		                 (values (list 'quote (car field))
-;;                  			     (let ((par (memq (car field) (cdr make))))
-;;			                          (and (pair? par) (car par)))))
-;;          	  fields)))
-;;    `(begin
-;;       (define (,? ,obj)
-;;     	   (and (let? ,obj)
-;;	            (eq? (let-ref ,obj ',typ) ',type)))
-;;       (define ,make
-;;         (inlet ',typ ',type ,@args))
-;;       ,@(map (lambda (field)
-;;        	      (when (pair? field)
-;;        	        (if (null? (cdr field))
-;;        		        (values)
-;;        		        (if (null? (cddr field))
-;;        		          `(define (,(cadr field) ,obj)
-;;        			        (let-ref ,obj ',(car field)))
-;;        		            `(begin
-;;        			             (define (,(cadr field) ,obj)
-;;        			               (let-ref ,obj ',(car field)))
-;;        			             (define (,(caddr field) ,obj val)
-;;        			               (let-set! ,obj ',(car field) val)))))))
-;;          	  fields)
-;;       ',type)))
-
-;; (parameterize ((radix 2) (print-length 10))
-;;   (f 12))
-;; 
-;; (with (lambda () (f 12)) radix 2 print-length 10)
-
-
 ;;JiL is explicit because other modules, e.g., Base.ScopedValues, export another with
 (macro parameterize (bindings . body)
+  "Evaluate the body while the parameters have other values, as in `(parameterize ((radix 2)) ...)`."
   `((. JiL with) (lambda () ,@body) ,@(apply append (map (lambda (binding) (list (car binding) (cadr binding))) bindings))))
 
 
 (export raise)
 
 (macro guard (var&cond-clauses . body)
+  "Evaluate the body and, if there is an exception, the clauses, which are like the ones of `cond`.
+
+The exception is the value of the variable. If no clause applies, it is thrown again.
+
+```
+(guard (e ((string? e) (list 'caught e)))
+  (raise \"oops\")) ; (caught \"oops\")
+```"
   (let ((var (car var&cond-clauses))
         (cond-clauses (cdr var&cond-clauses)))
     `(try (begin ,@body)
@@ -263,7 +298,9 @@
                      '()
                      '((else (rethrow))))))))
 
-(def (raise e) (throw e))
+(def (raise e)
+  "Throw `e`, which might be any value. See `guard`."
+  (throw e))
 
 ;; Error objects, in the R7RS mold. JiLError carries a message and a list
 ;; of irritants: (raise (JiLError "no such color" (list color))). Julia's
@@ -273,9 +310,12 @@
 
 (export error-object? error-object-message error-object-irritants)
 
-(def (error-object? obj) (isa obj Exception))
+(def (error-object? obj)
+  "Return whether `obj` is an exception, either from JiL or from Julia."
+  (isa obj Exception))
 
 (def (error-object-message e)
+  "Return the message of the exception `e`."
   (if (isa e JiLError)
     (. e msg)
     (if (isa e ErrorException)
@@ -283,6 +323,7 @@
       (string e))))
 
 (def (error-object-irritants e)
+  "Return the list of the irritants of the exception `e`, which is empty for the exceptions of Julia."
   (if (isa e JiLError)
     (as-list (. e irritants))
     (list)))
@@ -293,4 +334,6 @@
 
 (export newline) ;; display and write are not exported, see names_shared_with_base
 
-(def (newline) (println)) ;; display and write are defined in Library.jl
+(def (newline)
+  "Print a line break."
+  (println)) ;; display and write are defined in Library.jl

@@ -17,14 +17,11 @@ However, JiL is much more than just that. In the good tradition of Lisp, we plan
 
 JiL needs Julia 1.12 or later.
 
-Install with the Julia package manager [Pkg](https://pkgdocs.julialang.org/):
+JiL is not a registered package, so install it from its repository with the Julia package manager
+[Pkg](https://pkgdocs.julialang.org/):
 
 ```jl
-pkg> add JiL  # Press ']' to enter the Pkg REPL mode.
-```
-or
-```jl
-julia> using Pkg; Pkg.add("JiL")
+julia> using Pkg; Pkg.add(url="https://github.com/aptmcl/JiL.jl")
 ```
 
 ## Usage
@@ -32,6 +29,9 @@ julia> using Pkg; Pkg.add("JiL")
 ```jl
 using JiL
 ```
+
+From then on, an open parenthesis at the beginning of a line starts a JiL form, both in the REPL and
+in the files that are loaded (see [Files and scripts](#files-and-scripts)).
 
 You can use Julia syntax
 
@@ -198,7 +198,6 @@ As an example, consider the form (when <condition> <action>)
 ```scheme
 julia> (macro when (condition action)
          (list (quote if) condition action (quote nothing)))
-@when##241 (macro with 1 method)
 ```
 Let's test it
 ```scheme
@@ -278,23 +277,24 @@ Good math
 You deserve a prize
 ```
 Just like any other Lisp, JiL allows manual macroexpanding for
-debugging purposes
+debugging purposes. The result is the Julia code of the expansion
 ```scheme
 julia> (macroexpand (when (= (+ 1 1) 3)
                       (println "Good math")
                       (println "You deserve a prize")))
-(if (= (+ 1 1) 3)
-  (begin
-    (println "Good math")
-    (println "You deserve a prize"))
-  nothing)
+:(if 1 + 1 == 3
+      println("Good math")
+      println("You deserve a prize")
+  else
+      nothing
+  end)
 ```
 Scheme tradionalists might prefer to specify varargs 
 using the dot notation. Clearly, we can convert from dot notation
 to varargs using the as-list function but, as before, the actual 
 varargs will be collected in a tuple which we will have to convert
 into a list. We can abstract that process with a macro-defining 
-macro for Scheme's define.
+macro for Scheme's define. JiL already includes this macro, as well as all others in this section.
 We start by defining two functions, one to maybe wrap multiple
 forms in a begin expression.
 ```scheme
@@ -320,16 +320,14 @@ the converted parameter.
 ```
 Now, we can define the define macro.
 ```scheme
-
-(def define 
-  (macro (sig form (... extra-forms))
-    (let ((body (maybe-wrap-in-begin form (as-list extra-forms))))
-      (if (symbol? sig)
-        `(def ,sig ,body)
-        (let ((name (car sig))
-              (params (as-list (cdr sig))))
-          `(def (,name ,@params)
-             ,(maybe-convert-last-to-list params body)))))))
+(macro define (sig form (... extra-forms))
+  (let ((body (maybe-wrap-in-begin form (as-list extra-forms))))
+    (if (symbol? sig)
+      `(def ,sig ,body)
+      (let ((name (car sig))
+            (params (as-list (cdr sig))))
+        `(def (,name ,@params)
+           ,(maybe-convert-last-to-list params body))))))
 ```
 Here are a few examples of use.
 ```scheme
@@ -354,14 +352,12 @@ julia> (mystery 1)
 We can apply the same principles to provide a simplified 
 form of macro definition
 ```scheme
-(def defmacro 
-  (macro (sig form (... extra-forms))
-    (let ((name (car sig))
-          (params (as-list (cdr sig)))
-          (body (maybe-wrap-in-begin form (as-list extra-forms))))
-      `(def ,name 
-         (macro ,params
-           ,(maybe-convert-last-to-list params body))))))
+(macro defmacro (sig form (... extra-forms))
+  (let ((name (car sig))
+        (params (as-list (cdr sig)))
+        (body (maybe-wrap-in-begin form (as-list extra-forms))))
+    `(macro ,name ,params
+       ,(maybe-convert-last-to-list params body))))
 ```
 Using this form we can further simplify the definition of
 the when macro.
@@ -380,20 +376,19 @@ This does not prevent the macro from expanding into names that are bound in the 
 Here is a contrived example that demonstrates shadowing:
 
 ```scheme
-julia> (macro foo () '"Outer macro")
-@foo##242 (macro with 1 method)
+julia> (macro where-am-i () '"Outer macro")
 
-julia> (list (foo) 
-         (let ((foo (lambda () "Inner function")))
-           (list (foo)
+julia> (list (where-am-i)
+         (let ((where-am-i (lambda () "Inner function")))
+           (list (where-am-i)
              (let ()
-               (macro foo () '"Inner macro")
-               (foo)))))
+               (macro where-am-i () '"Inner macro")
+               (where-am-i)))))
 ("Outer macro" ("Inner function" "Inner macro"))
 ```
 
 The pattern 
-```scheme
+```text
 (let ()
   (macro ...)
   ...)
@@ -402,11 +397,12 @@ illustrates the creation of locally-scoped macros. This pattern is directly supp
 by the macrolet form:
 
 ```scheme
-(list (foo) 
-  (let ((foo (lambda () "Inner function")))
-    (list (foo)
-      (macrolet ((foo () '"Inner macro"))
-        (foo)))))
+julia> (list (where-am-i)
+         (let ((where-am-i (lambda () "Inner function")))
+           (list (where-am-i)
+             (macrolet ((where-am-i () '"Inner macro"))
+               (where-am-i)))))
+("Outer macro" ("Inner function" "Inner macro"))
 ```
 
 Obviously, these macros suffer from a total lack of hygiene and _intended_ name capture is an obvious possibility.
@@ -414,7 +410,6 @@ Obviously, these macros suffer from a total lack of hygiene and _intended_ name 
 ```scheme
 julia> (defmacro (capture-i)
          'i)
-@capture-i##252 (macro with 1 method)
 
 julia> (let ((i 10))
          (+ (capture-i)
@@ -429,7 +424,6 @@ Obviously, these macros suffer from a total lack of hygiene and _unintended_ nam
 julia> (defmacro (captured-i expr)
          `(let ((i 10))
             ,expr))
-@captured-i##253 (macro with 1 method)
 
 julia> (let ((i 20))
          (+ i (captured-i i)))
@@ -443,7 +437,6 @@ julia> (defmacro (non-captured-i expr)
          (let ((i (gensym)))
            `(let ((,i 10))
               ,expr)))
-@non-captured-i##254 (macro with 1 method)
 
 julia> (let ((i 20))
          (+ i (non-captured-i i)))
@@ -453,11 +446,13 @@ julia> (let ((i 20))
 Identifier macros are also available, via symbol-macro and symbol-macrolet. Here are two examples:
 
 ```scheme
-julia> (symbol-macro rnd (rand Int8))
-@rnd##249 (macro with 1 method)
+julia> (def ticks 0)
+0
 
-julia> (list rnd rnd rnd)
-(55 30 -89)
+julia> (symbol-macro tick (set! ticks (+ ticks 1)))
+
+julia> (list tick tick tick)
+(1 2 3)
 
 julia> (symbol-macrolet ((x 'foo))
          (list x (let ((x 'bar)) x)))
@@ -472,6 +467,75 @@ two exceptions:
   a definition in the module with that name, a call uses it instead.
 - `type`, `struct`, `mutable-struct`, `module`, `using` and `export` only make sense at toplevel.
   In a local scope, they can be the names of functions.
+
+## Documentation
+
+A string before the body documents a function, a variable, a macro, or a type, in the forms `def`, `defconst`,
+`define`, `macro`, `defmacro`, `symbol-macro`, `struct`, `mutable-struct` and `type`. As in Julia, the
+documentation is shown by the help mode of the REPL and by `@doc`:
+
+```scheme
+julia> (def (fahrenheit celsius)
+         "Convert a temperature from Celsius to Fahrenheit."
+         (+ (/ (* celsius 9) 5) 32))
+fahrenheit (generic function with 1 method)
+
+julia> (@doc fahrenheit)
+  Convert a temperature from Celsius to Fahrenheit.
+
+julia> (def absolute-zero "The lowest temperature, in Celsius." -273.15)
+-273.15
+
+julia> (struct Reading "A temperature and its place." celsius place)
+```
+
+What is defined by other forms, e.g., `defclass` and `defgeneric`, can be documented afterwards, as in
+`(@doc "A geometric shape." Shape)`.
+
+A string that is the only form of the body is the value, and not the documentation, except in types.
+Only the definitions of a module can be documented. In internal definitions, the string is ignored.
+
+All names that JiL exports are documented, e.g., `(@doc car)`. The macros of JiL are not exported,
+so use `(@doc (. JiL cond))` or, in the help mode, `JiL.cond`. The help mode uses the syntax of Julia, so
+other names need `var"..."`, as in `var"absolute-zero"` or `JiL.var"delay-force"`.
+
+## Files and scripts
+
+JiL code can be in two kinds of files:
+
+- The ones whose first line is `#lang:jil` only have JiL forms. The usual extension is `.jil`.
+- All others might have both Julia code and JiL forms, as in the REPL
+  (see [Mixing Julia and JiL](#mixing-julia-and-jil)).
+
+For example, this might be the content of the file `hello.jil`:
+
+```text
+#lang:jil
+
+(define (hello name)
+  (println "Hello, " name "!"))
+
+(hello "world")
+```
+
+To load a file, use `include("hello.jil")` or, in JiL, `(include "hello.jil")`, after `using JiL`.
+
+Julia parses an entire file before evaluating it. Thus, JiL needs to be loaded _before_ the file that uses
+it, and a script that starts with `using JiL` cannot have JiL forms in the same file. To run a script, use
+
+```text
+julia -e "using JiL; include(ARGS[1])" hello.jil
+```
+
+Likewise, the main file of a package, e.g., `src/MyPackage.jl`, only has Julia code, and it includes the
+files with JiL code:
+
+```text
+module MyPackage
+using JiL
+include("code.jil")
+end
+```
 
 ## Mixing Julia and JiL
 
@@ -543,6 +607,40 @@ julia> (list 1.5f0 99999999999999999999 1/3 #xff #x-1/a #e1.5 #i1/2)
 
 A backslash at the end of a line of a string joins it to the next one.
 
+## Other forms from Scheme
+
+JiL also includes these forms of R7RS: `case`, `cond` with `=>`, `define-values`, `delay`, `delay-force`, `do`,
+`guard`, `let-values`, `let*-values`, `letrec`, `letrec*`, `parameterize`, `unless` and `when`:
+
+```scheme
+julia> (define (kind n)
+         (case n
+           ((0) 'zero)
+           ((1 3 5 7 9) 'odd)
+           (else 'other)))
+kind (generic function with 1 method)
+
+julia> (map kind (list 0 3 4))
+(zero odd other)
+
+julia> (letrec ((is-even (lambda (n) (if (= n 0) true (is-odd (- n 1)))))
+                (is-odd (lambda (n) (if (= n 0) false (is-even (- n 1))))))
+         (is-even 10))
+true
+
+julia> (define-values (q r) (floor/ 17 5))
+(3, 2)
+```
+
+The expression in `delay` is evaluated only once, when the value of the promise is needed:
+
+```scheme
+julia> (let ((p (delay (begin (println "computing") (* 6 7)))))
+         (list (force p) (force p)))
+computing
+(42 42)
+```
+
 ## Library
 
 JiL includes many functions of R7RS. These are the ones that need some explanation:
@@ -595,36 +693,36 @@ Elsewhere, `(:: x Int)` checks that the value of `x` has that type.
 define a subtype, replace the name with a list containing the name and the supertype:
 
 ```scheme
-julia> (type Shape)
+julia> (type Vehicle)
 
-julia> (type (Round Shape))
+julia> (type (Motorized Vehicle))
 
-julia> (mutable-struct (Circle Round) (:: radius Float64) name)
+julia> (mutable-struct (Car Motorized) (:: speed Float64) name)
 
-julia> (define (area (:: c Circle)) (* 3 (square (. c radius))))
-area (generic function with 1 method)
+julia> (define (distance (:: c Car) hours) (* (. c speed) hours))
+distance (generic function with 1 method)
 
-julia> (define c (Circle 1 "unit"))
-Circle(1.0, "unit")
+julia> (define c (Car 90 "slow"))
+Car(90.0, "slow")
 
-julia> (area c)
-3.0
+julia> (distance c 2)
+180.0
 ```
 
-`(. c radius)` is a field of an object. It can also be assigned, alone or together with variables:
+`(. c speed)` is a field of an object. It can also be assigned, alone or together with variables:
 
 ```scheme
-julia> (set! (. c radius) 2)
-2
+julia> (set! (. c speed) 120)
+120
 
 julia> (define old-name "")
 ""
 
-julia> (set! (old-name (. c name)) (values (. c name) "double"))
-("unit", "double")
+julia> (set! (old-name (. c name)) (values (. c name) "fast"))
+("slow", "fast")
 
 julia> c
-Circle(2.0, "double")
+Car(120.0, "fast")
 ```
 
 ## Internal definitions
@@ -786,6 +884,21 @@ the package is loaded. If the package needs them in its `__init__` function, it 
 `JiL.register_methods(@__MODULE__)`. Classes, generic functions and instances cannot be serialized
 nor sent to other processes.
 
+## The generated Julia code
+
+The string macro `jil` returns the Julia code of a JiL form, without evaluating it:
+
+```jl
+julia> jil"(def (f x) (if (> x 0) x (- x)))"
+:(f(x) = if x > 0
+          x
+      else
+          -x
+      end)
+```
+
+To print the code of all forms before they are evaluated, use `JiL.debug_lisp_to_julia[] = true`.
+
 ## Source locations and error reporting
 
 JiL records source locations from the reader all the way into the compiled
@@ -817,7 +930,7 @@ unaffected.
 A `MethodError` involving JiL functions or JiL data is additionally
 restated in JiL syntax:
 
-```
+```scheme
 julia> (+ (list 1 2) 3)
 ERROR: MethodError: no method matching +(::Cons{Int64}, ::Int64)
 The function `+` exists, but no method is defined for this combination of argument types.
