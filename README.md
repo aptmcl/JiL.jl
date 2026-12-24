@@ -462,6 +462,54 @@ julia> (symbol-macrolet ((x 'foo))
 (foo bar)
 ```
 
+## Mixing Julia and JiL
+
+In a file or in the REPL, an open parenthesis at the beginning of a line starts a JiL form,
+and so does one that is preceded by a quote or a backquote. Everything else is Julia. To
+write Julia code that starts with a parenthesis, precede it with a space. As `'('` is a
+Julia character, a quoted list that starts with another quote needs a space between them,
+as in `'( 'a b)`. Files whose first
+line is `#lang:jil` only have JiL forms.
+
+The JiL comments can also be used between forms, either at the beginning of a line or after
+a JiL form:
+
+```scheme
+; This is a comment
+(def x 1) ; and so is this
+#| These can have
+   several lines |#
+```
+
+This means that a semicolon after a JiL form does not separate it from other code in the
+same line. When there is no `|#`, `#|` starts a Julia comment, so that lines such as
+`#| echo: false` keep their meaning.
+
+## Literals
+
+Numbers have the same types as in Julia, including the ones that do not fit in an `Int`.
+Besides the Julia syntax for decimal numbers, there are fractions and prefixes for the radix
+(`#b`, `#o`, `#d` and `#x`) and the exactness (`#e` and `#i`):
+
+```scheme
+julia> (list 1.5f0 99999999999999999999 1/3 #xff #x-1/a #e1.5 #i1/2)
+(1.5f0 99999999999999999999 1//3 255 -1//10 3//2 0.5)
+```
+
+| Syntax | Meaning |
+|---|---|
+| `#t`, `#true`, `true` | True |
+| `#f`, `#false`, `false` | False |
+| `#\a`, `#\(`, `#\space`, `#\x3bb` | Characters. The names are the ones of R7RS, plus `linefeed`, `nul`, `page` and `rubout` |
+| `"a\tb"` | A string, with the escape sequences of Julia. Contrary to R7RS, there is no semicolon after `\x41` |
+| `#(1 2 3)` | A vector |
+| `#:name` | A keyword |
+| `#{a b}#` | A symbol with any characters |
+| `#;form` | Ignores the form |
+| `#0=form`, `#0#` | A form that is used again in the same toplevel form |
+
+A backslash at the end of a line of a string joins it to the next one.
+
 ## Internal definitions
 
 A definition inside the body of a function, `let`, `for`, etc, creates a variable (or

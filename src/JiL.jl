@@ -26,8 +26,19 @@ single_form(ast) =
     length(forms) == 1 ? forms[1] : nothing
   end
 
+form_exception(form) =
+  let detail = form.args[1]
+    detail isa Exception ? detail : Meta.ParseError(detail)
+  end
+
+# The forms of the text of a string macro, whose syntax errors are reported immediately.
+parse_jil_string(str) =
+  let (ast, _) = jil_parse(str, "nofile", 0, 0, :all)
+    ends_in_error(ast) ? throw(form_exception(ast.args[end])) : ast
+  end
+
 macro jil_str(str)
-  let (ast, offset) = jil_parse(str, "nofile", 0, 0, false),
+  let ast = parse_jil_string(str),
       form = single_form(ast)
     isnothing(form) ?
       :(clean_expr!((@macroexpand($ast)))) :
@@ -36,13 +47,11 @@ macro jil_str(str)
 end
 
 macro jilEval_str(str)
-  let (ast, offset) = jil_parse(str, "nofile", 0, 0, false)
-    esc(ast)
-  end
+  esc(parse_jil_string(str))
 end
 
 macro jilm_str(str)
-  let (ast, offset) = jil_parse(str, "nofile", 0, 0, false),
+  let ast = parse_jil_string(str),
       form = single_form(ast)
     esc(isnothing(form) ?
           QuoteNode(clean_expr!(macroexpand(__module__, ast))) :
