@@ -599,6 +599,76 @@ then that is the one used in both languages. Importing Julia's own version (e.g.
 does. To extend JiL's `display` and `write` with methods for other types, use, e.g.,
 `(module-def JiL (display (:: p Point)) ...)`.
 
+## Object system
+
+JiL has an object system similar to the one of Common Lisp (CLOS), which is independent from Julia's
+types. A class has superclasses and slots, and a generic function has methods that are specialized on
+the classes of its arguments:
+
+```scheme
+julia> (defclass Shape () ((name :initform "shape" :reader shape-name)))
+<Class Shape>
+
+julia> (defclass Circle (Shape) (center (radius :initform 1) (name :initform "circle")))
+<Class Circle>
+
+julia> (defmethod describe-shape ((s Shape)) (list (shape-name s)))
+<MultiMethod describe-shape(Shape)>
+
+julia> (defmethod describe-shape ((c Circle)) (append (call_next_method) (list (. c radius))))
+<MultiMethod describe-shape(Circle)>
+
+julia> (describe-shape (new Circle (kw radius 5)))
+("circle" 5)
+```
+
+A slot is a name or a list with the name and its options: `:initform`, with an expression that is
+evaluated for each new instance, `:reader`, and `:writer`, with the names of the functions that read
+and change the slot. A slot that is declared again in a subclass is the same slot, and it keeps its
+initial value unless the subclass provides another one. A slot without an initial value is `missing`.
+
+In a method, the parameters without a class accept any value, including the ones that are not instances.
+Julia types cannot be used as classes. As in functions, the last parameters might be optional or a rest
+parameter, but not keywords. Methods with different numbers of parameters can coexist. When a call has
+several applicable methods, the most specific one is called, and `(call_next_method)` calls the next
+one with the same arguments.
+
+A method might have a role after the name of the function. The `:before` and `:after` methods run
+before and after the others, and their values are ignored:
+
+```scheme
+julia> (defmethod describe-shape :before ((s Shape)) (println "Describing..."))
+<MultiMethod describe-shape(Shape)>
+
+julia> (describe-shape (new Shape))
+Describing...
+("shape")
+```
+
+To change how instances are printed, add methods to `print_object`, e.g.,
+`(defmethod print_object ((s Shape) io) (print io "a shape"))`, and to change how they are
+initialized, to `initialize`.
+
+It is possible to evaluate the definitions again. `defgeneric` preserves the methods of a generic function
+that the module already has, and `defclass` preserves a class when its superclasses and slots are the same.
+Otherwise, it creates another class, with a warning, because the previous methods, subclasses and
+instances still refer to the previous one. When only the initial values change, the subclasses
+need to be evaluated again to inherit them.
+
+In Julia, the same definitions are written as follows:
+
+```julia
+@defclass(Shape, [], [[name="shape", reader=shape_name]])
+@defclass(Circle, [Shape], [center, radius=1, name="circle"])
+@defmethod describe_shape(s::Shape) = [shape_name(s)]
+@defmethod before describe_shape(s::Shape) = println("Describing...")
+```
+
+A package can add methods to the generic functions of other packages. They are added again after
+the package is loaded. If the package needs them in its `__init__` function, it should start with
+`JiL.register_methods(@__MODULE__)`. Classes, generic functions and instances cannot be serialized
+nor sent to other processes.
+
 ## Source locations and error reporting
 
 JiL records source locations from the reader all the way into the compiled

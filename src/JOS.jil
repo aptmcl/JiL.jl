@@ -30,13 +30,46 @@ Maybe we can map the generic function stuff to Julia's multiple dispatch, but I'
                     slots)))
     `(@defclass ,name (vect ,@supers) (vect ,@slots))))
 
-(macro defgeneric (name params)
-  `(def ,name ((. JiL new_generic) ',name)))
+(macro defgeneric (name params . combination)
+  `(def ,name (@generic_function ,name ,@combination)))
 
-(macro defmethod (name params form)
-  (let ((params (map (lambda (p) 
-                       (if (pair? p) `(:: ,(car p) ,(cadr p)) p)) params)))
-    `(@defmethod (def (,name ,@params) ,form))))
+;; Optional, variadic, and keyword parameters are left as they are.
+(def (method-parameter p)
+  (if (pair? p)
+    (case (car p)
+      ((... ::) p)
+      ;; A parameter might also have these names, e.g., (kw C) instead of (kw name default)
+      ((kw parameters) (if (and (= (length p) 2) (symbol? (cadr p))) `(:: ,(car p) ,(cadr p)) p))
+      (else `(:: ,(car p) ,(cadr p))))
+    p))
+
+(def (role? form)
+  (and (symbol? form) (startswith (string form) ":")))
+
+;; A role without the colon would be a rest parameter, and the parameters would be part of the body
+(def (role-without-colon? definition)
+  (and (in (car definition) '(before primary after around))
+       (pair? (cdr definition))
+       (list? (cadr definition))
+       (pair? (cddr definition))))
+
+;; The role is optional, e.g., (defmethod draw :before ((s Shape)) ...)
+(macro defmethod (name . definition)
+  (case (car definition)
+    ((:before) `(jos-method (before) ,name ,@(cdr definition)))
+    ((:primary) `(jos-method (primary) ,name ,@(cdr definition)))
+    ((:after) `(jos-method (after) ,name ,@(cdr definition)))
+    (else
+     (if (or (role? (car definition)) (role-without-colon? definition))
+       (error "Unknown role " (car definition) " in the definition of a method of " name
+              ": it must be :before, :primary, or :after.")
+       `(jos-method () ,name ,@definition)))))
+
+(macro jos-method (role name params form (... extra-forms))
+  (let ((params (map method-parameter (as-list params)))
+        (body (maybe-wrap-in-begin form (as-list extra-forms))))
+    `(@defmethod ,@role (def (,name ,@params)
+                          ,(maybe-convert-last-to-list params body)))))
 
 (def is-instance is_instance)
 (def instance-class instance_class)
@@ -59,6 +92,7 @@ Maybe we can map the generic function stuff to Julia's multiple dispatch, but I'
 (def generic-methods generic_methods) 
 (def method-specializers method_specializers) 
 (def method-procedure method_procedure) 
+(def method-role method_role)
 (def new-class new_class)
 (def new-generic new_generic)
 (def new-method new_method)
@@ -96,6 +130,7 @@ Maybe we can map the generic function stuff to Julia's multiple dispatch, but I'
   generic-methods 
   method-specializers 
   method-procedure 
+  method-role
   new-class
   new-generic
   new-method

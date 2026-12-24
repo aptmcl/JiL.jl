@@ -72,5 +72,6 @@ __init__() = begin
   install_jil_parser() # Let's have the parser ready
   isinteractive() && install_jil_backtraces()
   install_jil_error_hints() # additive, so unconditional
+  push!(Base.package_callbacks, register_methods) # See JOS.jl
 end
 end
