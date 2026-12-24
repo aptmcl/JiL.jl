@@ -462,6 +462,15 @@ julia> (symbol-macrolet ((x 'foo))
 (foo bar)
 ```
 
+The special forms, e.g., `if`, `for` or `type`, are always recognized, so it is an error to define
+a function, macro or struct with one of these names. Variables can have these names. There are
+two exceptions:
+
+- `=`, `values`, `vect` and `tuple` look like functions. When there is a local variable, macro or
+  a definition in the module with that name, a call uses it instead.
+- `type`, `struct`, `mutable-struct`, `module`, `using` and `export` only make sense at toplevel.
+  In a local scope, they can be the names of functions.
+
 ## Mixing Julia and JiL
 
 In a file or in the REPL, an open parenthesis at the beginning of a line starts a JiL form,
@@ -509,6 +518,49 @@ julia> (list 1.5f0 99999999999999999999 1/3 #xff #x-1/a #e1.5 #i1/2)
 | `#0=form`, `#0#` | A form that is used again in the same toplevel form |
 
 A backslash at the end of a line of a string joins it to the next one.
+
+## Types and structs
+
+`(:: x Int)` is the variable `x` with a type. It can be used wherever a variable is defined, e.g., in
+parameters, `define`, `let`, `for`, `do` and `define-values`, and in the fields of structs. In parameters,
+the type selects the method that is called. In all others, the values are converted to the type.
+Elsewhere, `(:: x Int)` checks that the value of `x` has that type.
+
+`type` defines an abstract type, and `struct` and `mutable-struct` define types with fields. To
+define a subtype, replace the name with a list containing the name and the supertype:
+
+```scheme
+julia> (type Shape)
+
+julia> (type (Round Shape))
+
+julia> (mutable-struct (Circle Round) (:: radius Float64) name)
+
+julia> (define (area (:: c Circle)) (* 3 (square (. c radius))))
+area (generic function with 1 method)
+
+julia> (define c (Circle 1 "unit"))
+Circle(1.0, "unit")
+
+julia> (area c)
+3.0
+```
+
+`(. c radius)` is a field of an object. It can also be assigned, alone or together with variables:
+
+```scheme
+julia> (set! (. c radius) 2)
+2
+
+julia> (define old-name "")
+""
+
+julia> (set! (old-name (. c name)) (values (. c name) "double"))
+("unit", "double")
+
+julia> c
+Circle(2.0, "double")
+```
 
 ## Internal definitions
 

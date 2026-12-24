@@ -26,25 +26,26 @@
            (equal?? (car s1) (car s2))
            (equal?? (cdr s1) (cdr s2)))))
 
+;;The functions of the expansion are GlobalRefs, e.g., list_ref, as the variables around it might have the same names.
 (def (optimize-quasiquote expr)
   (if (equal?? '(quote ?) expr)
     (list 'quote (optimize-quasiquote (cadr expr)))
-    (if (equal?? '(append ? (quote ())) expr) ;;(append ... (quote ())) -> ...
+    (if (equal?? (list append_ref '? ''()) expr) ;;(append ... (quote ())) -> ...
       (optimize-quasiquote (cadr expr))
-      (if (equal?? '(append (list ?) ?) expr) ;;(append (list b) ...) -> (cons b ...)
-        (list 'cons (cadadr expr) (optimize-quasiquote (caddr expr)))
-        (if (equal?? '(append (quote (?)) ?) expr) ;;(append (quote (b)) ...) -> (cons (quote b) ...)
-          (list 'cons (list 'quote (caar (cdadr expr))) (optimize-quasiquote (caddr expr)))
+      (if (equal?? (list append_ref (list list_ref '?) '?) expr) ;;(append (list b) ...) -> (cons b ...)
+        (list cons_ref (cadadr expr) (optimize-quasiquote (caddr expr)))
+        (if (equal?? (list append_ref ''(?) '?) expr) ;;(append (quote (b)) ...) -> (cons (quote b) ...)
+          (list cons_ref (list 'quote (caar (cdadr expr))) (optimize-quasiquote (caddr expr)))
           expr)))))
 
 (def (qq-expand x depth)
   (if (pair? x)
     (cond ((eq? (car x) 'quasiquote)
-           (list 'cons (list 'quote (car x)) (qq-expand (cdr x) (+ depth 1))))
+           (list cons_ref (list 'quote (car x)) (qq-expand (cdr x) (+ depth 1))))
           ((or (eq? (car x) 'unquote)
                (eq? (car x) 'unquote-splicing))
            (cond ((> depth 0)
-                  (list 'cons (list 'quote (car x)) (qq-expand (cdr x) (- depth 1))))
+                  (list cons_ref (list 'quote (car x)) (qq-expand (cdr x) (- depth 1))))
                  ((and (eq? 'unquote (car x))
                        (not (null? (cdr x)))
                        (null? (cddr x)))
@@ -52,28 +53,28 @@
                  (else 
                   (error "Illegal"))))
           (else
-           (list 'append 
+           (list append_ref 
                  (qq-expand-list (car x) depth)
                  (qq-expand (cdr x) depth))))
     (if (vector? x)
-      (list 'list->vector (qq-expand (vector->list x) depth))
+      (list list_to_vector_ref (qq-expand (vector->list x) depth))
       (list 'quote x))))
 
 (def (qq-expand-list x depth)
   (if (pair? x)
     (cond ((eq? (car x) 'quasiquote)
-           (list 'list (list 'cons (list 'quote (car x)) (qq-expand (cdr x) (+ depth 1)))))
+           (list list_ref (list cons_ref (list 'quote (car x)) (qq-expand (cdr x) (+ depth 1)))))
           ((or (eq? (car x) 'unquote)
                (eq? (car x) 'unquote-splicing))
            (cond ((> depth 0)
-                  (list 'list (list 'cons (list 'quote (car x)) (qq-expand (cdr x) (- depth 1)))))
+                  (list list_ref (list cons_ref (list 'quote (car x)) (qq-expand (cdr x) (- depth 1)))))
                  ((eq? 'unquote (car x))
-                  (cons 'list (cdr x)))
+                  (cons list_ref (cdr x)))
                  (else
-                  (cons 'append (cdr x)))))
+                  (cons append_ref (cdr x)))))
           (else
-           (list 'list 
-                 (list 'append
+           (list list_ref 
+                 (list append_ref
                        (qq-expand-list (car x) depth)
                        (qq-expand (cdr x) depth)))))
     (list 'quote (list x))))

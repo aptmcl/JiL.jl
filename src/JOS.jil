@@ -25,10 +25,10 @@ Maybe we can map the generic function stuff to Julia's multiple dispatch, but I'
 (macro defclass (name supers slots)
   (let ((slots (map (lambda (s)
                       (if (pair? s)
-                        `(vect ,(car s) ,@(process-slot-options (cdr s)))
+                        `(%vect ,(car s) ,@(process-slot-options (cdr s)))
                         s))
                     slots)))
-    `(@defclass ,name (vect ,@supers) (vect ,@slots))))
+    `(@defclass ,name (%vect ,@supers) (%vect ,@slots))))
 
 (macro defgeneric (name params . combination)
   `(def ,name (@generic_function ,name ,@combination)))

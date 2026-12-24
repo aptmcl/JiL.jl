@@ -64,15 +64,16 @@
      (begin
        ,@body)))
 
+;;The variables are internal definitions, so all inits can refer to them and they can have types.
 (macro letrec (bindings . body)
-  `(let ,(map (lambda (binding) `(,(car binding) missing)) bindings)
-     ,@(map (lambda (binding) `(set! ,(car binding) ,(cadr binding))) bindings)
+  `(let ()
+     ,@(map (lambda (binding) `(def ,(car binding) ,(cadr binding))) bindings)
      (let () ,@body))) ;;The inits cannot see the definitions in the body
 
 ;;letrec* is identical to letrec but forces sequential binding, while in letrec that order is not specified.
 (macro letrec* (bindings . body)
-  `(let ,(map (lambda (binding) `(,(car binding) missing)) bindings)
-     ,@(map (lambda (binding) `(set! ,(car binding) ,(cadr binding))) bindings)
+  `(let ()
+     ,@(map (lambda (binding) `(def ,(car binding) ,(cadr binding))) bindings)
      (let () ,@body)))
 
 (macro do (bindings test&result . body)
@@ -96,12 +97,17 @@
     form
     `(begin ,form ,@extra-forms)))
 
+(def (param-name param)
+  (if (pair? param) ;;(:: name type)
+    (cadr param)
+    param))
+
 (def (maybe-convert-last-to-list params body)
   (if (null? params)
     body
     (let ((param (last params)))
       (if (and (pair? param) (eq? (car param) '...))
-        (let ((param-name (cadr param)))
+        (let ((param-name (param-name (cadr param))))
           `(let ((,param-name (as-list ,param-name)))
              ,body))
            body))))

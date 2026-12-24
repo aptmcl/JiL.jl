@@ -1239,6 +1239,162 @@ end
     @test eval_jil("(dotted 1 5 6 7)") == eval_jil("(list 1 5 '(6 7))")
     @test eval_jil("((lambda ((:: a Int) . rest) (list a rest)) 1 2)") == eval_jil("'(1 (2))")
   end
+  @testset "Types and fields" begin
+    let mod = Core.eval(Main, :(module TypesAndFields using JiL; end)),
+        run(form) = include_string(mod, form),
+        value(name) = Base.invokelatest(getglobal, mod, name)
+      run("(type Shape) (type (Round Shape)) (type Oval Round)
+           (struct (Circle Round) (:: radius Float64) name)
+           (mutable-struct Account (:: balance Int) log)
+           (mutable-struct (Ball Round) x)")
+      @test value(:Circle) <: value(:Round) <: value(:Shape)
+      @test supertype(value(:Oval)) === value(:Round)
+      @test fieldtypes(value(:Circle)) == (Float64, Any)
+      @test !ismutabletype(value(:Circle)) && ismutabletype(value(:Account)) && value(:Ball) <: value(:Round)
+      @test run("(let ((c (Circle 1 'c))) (list (. c radius) (. c name)))") == list(1.0, :c)
+      # Fields can be assigned, and are not variables
+      @test run("(def account (Account 1 '()))
+                 (define (deposit! a n) (set! (. a balance) (+ (. a balance) n)) (set! (. a log) (cons n (. a log))) a)
+                 (deposit! account 2)
+                 (list (. (deposit! account 3) balance) (. account log))") == list(6, list(3, 2))
+      @test run("(define (. account balance) 7) (def (. account log) 8) (list (. account balance) (. account log))") == list(7, 8)
+      @test run("(let ((n 0)) (set! ((. account balance) n) (values 1 2)) (list (. account balance) n))") == list(1, 2)
+      @test !isdefined(mod, :balance)
+      for (form, message) in ["(struct Wrong 1)" => "1 is not a variable",
+                              "(struct Wrong (. a b))" => "is not a field",
+                              "(struct (Wrong Shape Round) a)" => "struct requires 2 arguments but got 3",
+                              "(type Wrong Shape Round)" => "Can only have one supertype",
+                              "(type (Wrong Shape) Round)" => "Can only have one supertype",
+                              "(type (Wrong))" => "type requires 2 arguments but got 1"]
+        @test occursin(message, sprint(showerror, error_of(() -> run(form))))
+      end
+    end
+  end
+  @testset "Variables with types" begin
+    # Everywhere, the type converts the value, as in Julia
+    for (form, result) in [
+        "(let (((:: x Int) 1.0) (y 2.0)) (set! x 3.0) (list x y))" => (3, 2.0),
+        "(let* (((:: x Int) 1.0) ((:: y Float64) x)) (list x y))" => (1, 1.0),
+        "(let-values ((((:: a Int) b) (values 1.0 2.0)) (c 3)) (list a b c))" => (1, 2.0, 3),
+        "(let () (define (:: x Int) 1.0) (set! x 2.0) (list x))" => (2,),
+        "(let () (define-values ((:: x Int) y) (values 1.0 2.0)) (list x y))" => (1, 2.0),
+        "(let ((r '())) (for ((:: x Int) (vector 1.0 2.0)) (set! r (cons x r))) r)" => (2, 1),
+        "(do (((:: i Int) 0.0 (+ i 1.0)) ((:: j Int) 5.0)) ((= i 2) (list i j)))" => (2, 5),
+        # A loop, a function, and both
+        "(let loop (((:: i Int) 0.0) (r '())) (if (= i 2) r (loop (+ i 1.0) (cons i r))))" => (1, 0),
+        "(let loop (((:: i Int) 0.0)) (if (= i 2) '() (cons i (loop (+ i 1.0)))))" => (0, 1),
+        "(let loop (((:: i Int) 0.0)) (cond ((= i 3) (list i)) ((= i 1) (cons i (loop 2.0))) (else (loop (+ i 1.0)))))" => (1, 3),
+        "(letrec (((:: n Int) 0.0) (inc (lambda () (set! n (+ n 1.0)) n))) (inc) (list (inc)))" => (2,),
+        "(letrec* ((inc (lambda () (+ x 1))) ((:: x Int) 1.0)) (list (inc)))" => (2,),
+        "(let ((x 1)) (list (:: x Int)))" => (1,)]
+      let value = eval_jil(form)
+        @test Tuple(value) === result
+      end
+    end
+    @test_throws "expected String, got a value of type Int64" eval_jil("(:: 1 String)")
+    let mod = Core.eval(Main, :(module TypedGlobals using JiL; end)),
+        run(form) = include_string(mod, form)
+      run("(def (:: a Int) 1.0) (defconst (:: b Int) 2.0) (define-values ((:: c Int) d) (values 3.0 4.0))
+           (global (def (:: e Int) 5.0)) (try (def (:: f Int) 6.0) e false)
+           (let () (global (define-values ((:: g Int) h) (values 7.0 8.0))))
+           (define (change!) (set! a 9.0))")
+      @test run("(tuple a b c d e f g h)") === (1, 2, 3, 4.0, 5, 6, 7, 8.0)
+      @test run("(begin (change!) a)") === 9
+      @test occursin("set! cannot change the type of a", sprint(showerror, error_of(() -> run("(set! (:: a Int) 1)"))))
+      @test run("(define (f1 (:: x Int) (kw (:: y Float64) 2.0) (... (:: zs Int))) (list x y zs)) (list (f1 1) (f1 1 3.0 4 5))") ==
+            list(list(1, 2.0, list()), list(1, 3.0, list(4, 5)))
+      @test_throws "no method matching f1(::Int64, ::Int64)" run("(f1 1 2)")
+    end
+  end
+  @testset "Places" begin
+    @test eval_jil("(let-values (((a b) (values 1 2)) ((c d) (values 3 4)) (e 5) (f 6)) (list a b c d e f))") == list(1:6...)
+    @test eval_jil("(let-values ((() (values)) (a 1)) a)") == 1
+    # The initial value was once confused with the names after a list
+    @test eval_jil("(let-values (((a b) (values 1 2)) (c 3) (d 4)) (set! c 5) (list a b c d))") == list(1, 2, 5, 4)
+    for (form, message) in ["(let ((3 4)) 1)" => "3 is not a variable",
+                            "(let (((:: (a b) Int) 4)) 1)" => "(a b) is not a variable",
+                            "(let (((:: a) 4)) 1)" => ":: requires 2 arguments but got 1",
+                            "(let-values (((a (... b)) (values 1 '(2 3)))) b)" => "(... b) is not a variable",
+                            "(define-values (a (... b)) (values 1 2 3))" => "(... b) is not a variable",
+                            "(lambda ((a b)) 1)" => "(a b) is not a parameter",
+                            "(lambda (3) 1)" => "3 is not a parameter"]
+      @test occursin(message, sprint(showerror, error_of(() -> eval_jil(form))))
+    end
+  end
+  @testset "Generated code does not depend on the variables around it" begin
+    for (form, result) in ["((lambda (list) `(a ,list)) 1)" => "(a 1)",
+                           "((lambda (cons append) `(a ,cons ,@append (b ,cons) . c)) 1 '(2))" => "(a 1 2 (b 1) . c)",
+                           "((lambda (list cons append) `(,@list `(,cons ,',append))) '(1) 2 3)" => "(1 (quasiquote ((unquote cons) (unquote (quote 3)))))",
+                           "((lambda list (length list)) 1 2 3)" => "3",
+                           "(let () (define (f list . cons) `(,list . ,cons)) (f 1 2))" => "(1 2)",
+                           "(let ((list 1)) (define (f . list) list) (f 1 2))" => "(1 2)"]
+      @test string(eval_jil(form)) == string(eval_jil("'$result"))
+    end
+    # But the calls that the user writes do
+    @test eval_jil("(let ((list +)) `(a ,(list 1 2)))") == list(:a, 3)
+  end
+  @testset "Names of special forms" begin
+    # The forms are found among the methods of the compiler
+    @test JiL.special_forms ⊇ [:if, :def, Symbol("set!"), Symbol("let-values"), :., :(::), :(=)]
+    @test issubset([JiL.function_forms..., JiL.toplevel_forms...], JiL.special_forms)
+    for form in ["(def (type x) 1)", "(define (for . x) 1)", "(macro begin (x) 99)", "(defmacro (if x) 99)", "(struct let x)",
+                 "(let () (define (if x) x) 1)", "(macrolet ((begin (x) 1)) 1)"]
+      @test occursin("is a special form, so it cannot be redefined", sprint(showerror, error_of(() -> eval_jil(form))))
+    end
+    # Variables are not a problem
+    @test eval_jil("(let ((type 1) (for 2) (if 3)) (if (= type 1) (list type for if) 0))") == list(1, 2, 3)
+    # The forms that look like functions use the definition of the user
+    @test eval_jil("(let ((= (lambda (a b) 'mine))) (= 1 1))") == :mine
+    @test eval_jil("((lambda (values tuple) (list (values 1) (tuple 2 3))) list +)") == list(list(1), 5)
+    @test eval_jil("(macrolet ((values (x) `(list ,x ,x))) (values 1))") == list(1, 1)
+    # Anywhere inside the scope
+    @test eval_jil("(macrolet ((tuple (x) `(list 'mac ,x))) (let ((x 1)) (define (f y) (tuple y)) (list (tuple x) (f 2))))") ==
+          list(list(:mac, 1), list(:mac, 2))
+    @test eval_jil("(let ((tuple (lambda (x) (list 'mine x)))) (global (define (special-form-next x) (tuple x))) (special-form-next 4))") ==
+          list(:mine, 4)
+    # And the ones that Julia only accepts at toplevel do the same in local scopes
+    @test eval_jil("(let ((export (lambda (x) (* 2 x)))) (define (type x) (* 3 x)) (list (export 4) (type 4)))") == list(8, 12)
+    let mod = Core.eval(Main, :(module RedefinedForms using JiL; tuple(x) = (:julia, x); end))
+      @test include_string(mod, "(begin (define (vect x) (* 2 x)) (def a (vect 4)))
+                                 (def b (vect 5)) (def (= a b) 'eq) (def (values x) (list 'v x))
+                                 (list a b (= 1 1) (values 1) (tuple 3) (map = '(1) '(2)))") ==
+            list(8, 10, :eq, list(:v, 1), (:julia, 3), list(:eq))
+    end
+    # The macros of JiL do not use the definition of the user
+    let mod = Core.eval(Main, :(module RedefinedVect using JiL; vect(x, y) = [x, y]; end))
+      @test include_string(mod, "(defclass Shape () ((name :initform 1 :reader shape-name) size)) (defclass Round (Shape) (x))
+                                 (list (shape-name (new Round)) (vect 1 2))") == list(1, [1, 2])
+      @test include_string(mod, "(let ((vect 3)) (defclass Local () (a (b :initform 2))) (list vect (. (new Local) b)))") == list(3, 2)
+    end
+    @test eval_jil("(list (= 1 1) (values 1 2) (vect 3) (tuple 4))") == list(true, (1, 2), [3], (4,))
+  end
+  @testset "Forms that fail define nothing" begin
+    let mod = Core.eval(Main, :(module FailedForms using JiL; end)),
+        run(form) = include_string(mod, form)
+      @test_throws "Unbound variable nowhere" run("(begin (macro m () 1) (define (when x) x) (set! nowhere 1))")
+      @test isempty(JiL.find_JiL_scope(mod).lifted_forms)
+      @test_throws "`m` not defined" run("(m)")
+      @test run("(when true 5)") == 5
+      @test_throws "Unbound variable nowhere" run("(let () (macro m () 1) (set! nowhere 1))")
+      @test run("(+ 1 1)") == 2
+      # Even when the macro was already used
+      @test_throws "if requires 3 arguments" run("(begin (macro unless (x) x) (def (f y) (unless y)) (if))")
+      @test run("(unless false 4)") == 4
+      @test_throws "if requires 3 arguments" run("(let () (global (macro n () 5)) (n) (if))")
+      @test_throws "`n` not defined" run("(n)")
+      @test run("(let () (global (macro n () 5)) (n))") == 5
+      @test_throws "if requires 3 arguments" run("(begin (macro n () 6) (def (f) (n)) (if))")
+      @test run("(n)") == 5
+      @test isempty(JiL.find_JiL_scope(mod).lifted_forms)
+    end
+  end
+  @testset "Time to compile calls to many functions" begin
+    # Each new name used to take about 17 ms
+    let form(name) = list(name, 1, 2), convert(name) = JiL.tojulia(form(name), JiL.JiL_scope)
+      convert(:warm_up)
+      @test (@elapsed foreach(i -> convert(Symbol(:some_function_, i)), 1:200)) < 1
+    end
+  end
 end
 
 @testset "Library" begin
