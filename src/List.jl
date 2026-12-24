@@ -32,7 +32,8 @@ cons(a::A, d::D) where {A,D} = Pair(a, d)
 (::Colon)(h::T, t::List{L}) where {T, L} = cons(h, t)
 =#
 Base.convert(::Type{List{T1}}, l::Nil{T2}) where {T1, T2 <: T1} = Nil{T1}()
-Base.convert(::Type{List{T1}}, l::Cons{T2}) where {T1, T2 <: T1} = Cons{T1}(l.head, l.tail)
+Base.convert(::Type{List{T1}}, l::Cons{T2}) where {T1, T2 <: T1} =
+  T1 === T2 ? l : prepend(T1, collect(l), Nil{T1}())
 Base.convert(::Type{List}, t::Tuple) = list(t...)
 
 
@@ -42,7 +43,13 @@ Base.isempty(lst::Cons) = false
 Base.firstindex(lst::List) = 1
 
 Base.getindex(lst::Nil, i) = throw(BoundsError(lst, i))
-Base.getindex(lst::Cons, i) = i == 1 ? lst.head : getindex(lst.tail, i-1)
+Base.getindex(lst::Cons, i) =
+  begin
+    for (j, e) in enumerate(lst)
+      j == i && return e
+    end
+    throw(BoundsError(lst, i))
+  end
 
 Base.eltype(lst::List{T}) where {T} = T
 
@@ -54,15 +61,38 @@ list(elts...) =
     l
   end
 
-list(gen::Base.Generator) =
-  let iter(next) =
-        isnothing(next) ?
-          nil :
-          let (e, state) = next
-            cons(e, iter(iterate(gen, state)))
-          end
-    iter(iterate(gen))
+# Not collect, as it trusts the length of the source, which might change meanwhile.
+list(gen::Base.Generator) = prepend(foldl(push!, gen; init=Any[]), nil)
+
+# For the sources that are lists, which are immutable.
+list_from_lists(gen) = prepend(collect(gen), nil)
+
+#=
+The operations on lists must not recurse on the tail: Julia does not optimize tail calls,
+so they would overflow the stack for lists with some tens of thousands of elements.
+=#
+
+# The list with the elements followed by the tail, just like consing them one by one.
+prepend(elts, tail) = foldl((l, e) -> cons(e, l), Iterators.reverse(elts); init=tail)
+prepend(elts, tail::List) =
+  isempty(elts) ? tail : prepend(joined_eltype(elts, eltype(tail)), elts, tail)
+
+# Knowing the type of the elements avoids converting the list each time it changes.
+prepend(::Type{T}, elts, tail) where {T} =
+  let l::List{T} = convert(List{T}, tail)
+    for e in Iterators.reverse(elts)
+      l = Cons{T}(e, l)
+    end
+    l
   end
+
+# The type of the elements computed by successive conses.
+joined_eltype(elts, T) =
+  isconcretetype(eltype(elts)) ?
+    joined_type(eltype(elts), T) :
+    foldl((T, e) -> joined_type(typeof(e), T), Iterators.reverse(elts); init=T)
+
+joined_type(F, E) = F <: E ? E : typejoin(F, E)
 
 head(x::Cons{E}) where {E} = x.head::E
 tail(x::Cons{E}) where {E} = x.tail::List{E}
@@ -74,7 +104,7 @@ tail(x::Pair{A,D}) where {A,D} = x.cdr::D
 Base.first(x::Cons) = x.head
 Base.Iterators.drop(x::Cons, n::Integer) = n == 0 ? x : drop(x.tail, n-1)
 Base.iterate(l::List, ::Nil) = nothing
-Base.iterate(l::List, state::Cons = l) = state.head, state.tail
+Base.iterate(l::List, state::Cons = l) = state.head, unsourced(state.tail)
 
 Base.reverse(l::Nil{T}) where {T} = l
 Base.reverse(l::Cons{T}) where {T} = 
@@ -87,8 +117,35 @@ Base.reverse(l::Cons{T}) where {T} =
 
 import Base.==
 ==(x::Nil, y::Nil) = true
-==(x::Cons, y::Cons) = (x.head == y.head) && (x.tail == y.tail)
+==(x::Cons, y::Cons) = same_elements(==, x, y)
 ==(x::Pair, y::Pair) = (x.car == y.car) && (x.cdr == y.cdr)
+
+same_elements(same, x, y) =
+  begin
+    while x isa Cons && y isa Cons
+      same(x.head, y.head) || return false
+      x, y = unsourced(x.tail), unsourced(y.tail)
+    end
+    isempty(x) && isempty(y)
+  end
+
+# Lists can be keys of dictionaries, where equal keys must have the same hash. The
+# definitions in Base also overflow the stack, as they treat a list as a nested structure.
+Base.isequal(x::List, y::List) = same_elements(isequal, unsourced(x), unsourced(y))
+Base.isequal(x::Pair, y::Pair) = isequal(x.car, y.car) && isequal(x.cdr, y.cdr)
+Base.hash(l::List, h::UInt) = foldl((h, e) -> hash(e, h), l; init=hash(:JiLList, h))
+Base.hash(p::Pair, h::UInt) = hash(p.cdr, hash(p.car, hash(:JiLPair, h)))
+
+# The same as ===, which overflows the stack when it compares long lists.
+identical(x, y) = x === y
+identical(x::Cons{E}, y::Cons{E}) where {E} =
+  begin
+    while x isa Cons{E} && y isa Cons{E}
+      identical(x.head, y.head) || return false
+      x, y = x.tail, y.tail
+    end
+    x === y
+  end
 
 print_type = false
 
@@ -128,16 +185,13 @@ Base.length(l::Cons) =
     n
   end
 
-Base.last(l::Cons) =
-  isempty(l.tail) ?
-    l.head :
-    last(l.tail)
+Base.last(l::Cons) = foldl((_, e) -> e, l)
 
-Base.map(f::Base.Callable, lst::List) = list(f(e) for e in lst)
-Base.map(f::Base.Callable, lst1::List, lst2::List) = list(f(e1, e2) for (e1, e2) in zip(lst1, lst2))
-Base.map(f::Base.Callable, lst1::List, lst2::List, lst3::List) = list(f(e1, e2, e3) for (e1, e2, e3) in zip(lst1, lst2, lst3))
-Base.map(f::Base.Callable, lst1::List, lst2::List, lst3::List, lst4::List) = list(f(e1, e2, e3, e4) for (e1, e2, e3, e4) in zip(lst1, lst2, lst3, lst4))
-Base.filter(f::Function, lst::List) = list(e for e in lst if f(e))
+Base.map(f::Base.Callable, lst::List) = list_from_lists(f(e) for e in lst)
+Base.map(f::Base.Callable, lst1::List, lst2::List) = list_from_lists(f(e1, e2) for (e1, e2) in zip(lst1, lst2))
+Base.map(f::Base.Callable, lst1::List, lst2::List, lst3::List) = list_from_lists(f(e1, e2, e3) for (e1, e2, e3) in zip(lst1, lst2, lst3))
+Base.map(f::Base.Callable, lst1::List, lst2::List, lst3::List, lst4::List) = list_from_lists(f(e1, e2, e3, e4) for (e1, e2, e3, e4) in zip(lst1, lst2, lst3, lst4))
+Base.filter(f::Function, lst::List) = list_from_lists(e for e in lst if f(e))
 
 # This amounts to type piracy, so let's avoid it.
 #Base.cat() = list()

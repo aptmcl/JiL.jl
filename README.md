@@ -486,6 +486,29 @@ julia> (list (sum-all '(1 2 3)) total)
 With `set!`, the variable must already exist, either as a local variable or as a global
 variable of the module, defined in JiL or in Julia.
 
+## Loops and recursion
+
+Contrary to Scheme, Julia does not optimize tail calls, so a function that calls itself
+too many times overflows the stack, even when the call is the last thing that it does.
+For long iterations, use `do` or a named `let`, which are compiled to Julia loops:
+
+```scheme
+julia> (let loop ((i 0) (sum 0))
+         (if (= i 1000000)
+             sum
+             (loop (+ i 1) (+ sum i))))
+499999500000
+
+julia> (do ((i 0 (+ i 1))
+            (sum 0 (+ sum i)))
+           ((= i 1000000) sum))
+499999500000
+```
+
+In a named `let`, this only applies to the calls that are in tail position. All others
+are normal function calls. Each iteration has its own variables, so closures that capture
+them are not affected by the following iterations.
+
 ## Modules and packages
 
 JiL code can be used in any module or package. The macros defined in JiL (e.g.,

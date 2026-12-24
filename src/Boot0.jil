@@ -48,17 +48,14 @@
 ;; Other predicates
 (def (list? obj) (or (isa obj Nil) (isa obj Cons) (isa obj Sourced)))
 (def (atom? obj) (not (or (isa obj Pair) (isa obj List))))
-(def (proper-list? lst)
-  (or (null? lst)
-      (and (pair? lst)
-           (proper-list? (cdr lst)))))
+;; The chains of conses that do not end in an empty list are not lists but pairs.
+(def (proper-list? lst) (list? lst))
 (def (list* . args)
-  (begin
-    (def (process args)
-      (if (null? (cdr args))
-        (car args)
-        (cons (car args) (process (cdr args)))))
-    (process args)))
+  (let ((args (reverse args)))
+    (let loop ((rest (cdr args)) (res (car args)))
+      (if (null? rest)
+        res
+        (loop (cdr rest) (cons (car rest) res))))))
 
 
 (def (car c) (head c))
@@ -96,19 +93,15 @@
 
 
 (def (append . lsts)
-  (begin
-    (def (append2 a b)
-      (if (null? a)
-        b
-        (cons (car a) (append2 (cdr a) b))))
-    (def (process lsts)
-      (if (null? lsts)
-        (list)
-        (if (null? (cdr lsts))
-          (car lsts)
-          (append2 (car lsts) (process (cdr lsts))))))
-    (process lsts)))
-(def (eq? a b) (or (=== a b) (and (isa a Nil) (isa b Nil)))) ;; Nil{Symbol} is not === to, e.g., Nil{String}
+  (if (null? lsts)
+    (list)
+    (let ((lsts (reverse lsts)))
+      (let loop ((rest (cdr lsts)) (res (car lsts)))
+        (if (null? rest)
+          res
+          (loop (cdr rest) (append2 (car rest) res)))))))
+(def (append2 (:: a List) b) (prepend (collect a) b))
+(def (eq? a b) (or (identical a b) (and (isa a Nil) (isa b Nil)))) ;; Nil{Symbol} is not === to, e.g., Nil{String}
 (def (eqv? a b) (or (eq? a b) (and (=== (typeof a) (typeof b)) (isequal a b)))) ;; isequal distinguishes 0.0 from -0.0
 (def (not b) (! b))
 (def (empty? c) (isempty c))
@@ -125,47 +118,29 @@
 
 (export assq assv assoc memq memv member)
 
-(def (assq k alist)
-  (if (null? alist)
-    false
-    (if (eq? k (caar alist))
-      (car alist)
-      (assq k (cdr alist)))))
+(def (assq k alist) (assoc k alist eq?))
 
-(def (assv k alist)
-  (if (null? alist)
-    false
-    (if (eqv? k (caar alist))
-      (car alist)
-      (assv k (cdr alist)))))
+(def (assv k alist) (assoc k alist eqv?))
 
 (def (assoc k alist (kw compare equal?))
-  (if (null? alist)
-    false
-    (if (compare k (caar alist))
-      (car alist)
-      (assoc k (cdr alist) compare))))
+  (let loop ((alist alist))
+    (if (null? alist)
+      false
+      (if (compare k (caar alist))
+        (car alist)
+        (loop (cdr alist))))))
 
-(def (memq k list)
-  (if (null? list)
-    false
-    (if (eq? k (car list))
-      list
-      (memq k (cdr list)))))
+(def (memq k list) (member k list eq?))
 
-(def (memv k list)
-  (if (null? list)
-    false
-    (if (eqv? k (car list))
-      list
-      (memv k (cdr list)))))
+(def (memv k list) (member k list eqv?))
 
 (def (member k list (kw compare equal?))
-  (if (null? list)
-    false
-    (if (compare k (car list))
-      list
-      (member k (cdr list) compare))))
+  (let loop ((list list))
+    (if (null? list)
+      false
+      (if (compare k (car list))
+        list
+        (loop (cdr list))))))
 
 ;;Math
 (export ;;+nan.0 -nan.0 +inf.0 -inf.0 These are now literals

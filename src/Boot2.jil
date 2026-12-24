@@ -80,17 +80,14 @@
         (inits (map cadr bindings))
         (steps (map (lambda (b) (if (empty? (cddr b)) (car b) (caddr b))) bindings))
         (test (car test&result))
-        (result (cdr test&result)))
-    `(let ,(map list vars inits)
-       (letrec ((loop
-                  (lambda ()
-                    (if ,test
-                      (begin ,@result)
-                      (begin
-                        (let () ,@body) ;;Likewise, for the test, the result, and the steps
-                        (set! ,vars (values ,@steps))
-                        (loop))))))
-         (loop)))))
+        (result (cdr test&result))
+        (loop (gensym))) ;;The body might use another loop
+    `(let ,loop ,(map list vars inits)
+       (if ,test
+         (begin ,@result)
+         (begin
+           (let () ,@body) ;;Likewise, for the test, the result, and the steps
+           (,loop ,@steps))))))
 
 
 ;Scheme-like define
@@ -180,8 +177,12 @@
   ;; Containers must be compared element by element: eqv? ignores exactness inside them
   (cond ((eq? x y))
         ((and (pair? x) (pair? y))
-         (and (equal? (car x) (car y))
-              (equal? (cdr x) (cdr y))))
+         (let loop ((x x) (y y))
+           (and (equal? (car x) (car y))
+                (let ((x (cdr x)) (y (cdr y)))
+                  (if (and (pair? x) (pair? y))
+                    (loop x y)
+                    (equal? x y))))))
         ;; The types might differ, e.g., String and SubString, or Vector{Int} and Vector{Any}
         ((and (string? x) (string? y))
          (== x y))

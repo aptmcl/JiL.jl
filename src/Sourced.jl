@@ -36,10 +36,7 @@ Base.convert(::Type{List{T}}, s::Sourced) where {T} = convert(List{T}, unsourced
 
 # Deep removal of the wrappers, for forms that become runtime data.
 strip_sourced(s::Sourced) = strip_sourced(unsourced(s))
-strip_sourced(c::Cons) =
-  let h = strip_sourced(c.head), t = strip_sourced(c.tail)
-    h === c.head && t === c.tail ? c : cons(h, t)
-  end
+strip_sourced(c::Cons) = prepend(map(strip_sourced, collect(Any, c)), Nil{eltype(c)}())
 strip_sourced(p::Pair) =
   let a = strip_sourced(p.car), d = strip_sourced(p.cdr)
     a === p.car && d === p.cdr ? p : cons(a, d)

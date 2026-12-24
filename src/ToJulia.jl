@@ -422,7 +422,7 @@ tojulia_body(forms, scope) =
 # all lifted forms during the conversion (mainly local macros that need to be at toplevel).
 tojulia_toplevel(form, scope::Scope) =
   let ast = tojulia(form, scope)
-    maybe_wrap_toplevel([take_lifted!(scope)..., ast])
+    maybe_wrap_toplevel([take_lifted!(scope)..., loops_in_functions(ast)])
   end
 
 tojulia_toplevel(form, mod::Module) =
@@ -1154,20 +1154,164 @@ tojulia(::Val{:let}, forms, scope) =
         end)
     end
 
-tojulia(::Val{:namedlet}, (name, binds, body...), scope) =
+tojulia(::Val{:namedlet}, (name, bindings, body...), scope) =
   let name = tojulia_var(name, scope),
-      names = [tojulia_var(head(bind), scope) for bind in binds],
-      inits = [tojulia(head(tail(bind)), scope) for bind in binds],
-      scope = new_local_scope(names, inits, new_local_scope([name], [missing], scope))
-    # The inits are outside of the scope of the name, hence the outer call.
-    Expr(:call,
-         :(let $name = missing
-             $name($(names...), ) = begin
-               $(tojulia_body(body, scope)...)
-             end
-             $name
-           end),
-         inits...)
+      names = [tojulia_var(head(binding), scope) for binding in bindings],
+      inits = [tojulia(head(tail(binding)), scope) for binding in bindings],
+      scope = new_local_scope(names, inits, new_local_scope([name], [missing], scope)),
+      body = Expr(:block, tojulia_body(body, scope)...),
+      # A variable with the same name makes the loop inaccessible.
+      name = any(var -> binds(name, var), names) ? gensym(name) : name,
+      loop = NamedLet(name, map(_ -> gensym(name), names), gensym(name)),
+      loop_body = redefines(name, body) || has_jumps(body) ? body : loop_tail_calls(body, loop)
+    refers_to(name, loop_body) || has_jumps(body) ?
+      # The inits are outside of the scope of the name, hence the outer call.
+      Expr(:call,
+           named_function(name, names, loop_body === body ? body : loop_expr(loop, names, names, loop_body)),
+           inits...) :
+      loop_expr(loop, names, inits, loop_body)
+  end
+
+#=
+Julia does not optimize tail calls, so a named let cannot be just a recursive function,
+as it would overflow the stack after some tens of thousands of iterations. Instead, each
+call in tail position updates the state of the loop and starts another iteration. The
+variables are initialized from that state, because each iteration needs new ones, as they
+might be captured by closures. The function is only needed for the other uses of the name.
+
+This is done after the conversion to Julia, when there are no more macros to expand.
+=#
+struct NamedLet
+  name::Symbol
+  state::Vector{Symbol}
+  label::Symbol # Only used by inner loops, as a continue there would be for them.
+end
+
+loop_expr(loop, names, inits, body) =
+  let result = gensym(:result),
+      iteration = Expr(:let, simultaneous_assignment(names, loop.state), body),
+      label = refers_to(loop.label, body) ? [Expr(:symboliclabel, loop.label)] : []
+    # Some Julia macros, e.g., @testset, accept a block but not a let.
+    Expr(:block,
+         Expr(:let, simultaneous_assignment(loop.state, inits),
+              Expr(:block,
+                   Expr(:local, result),
+                   Expr(:while, true,
+                        Expr(:block, Expr(:(=), result, iteration), Expr(:break), label...)),
+                   result)))
+  end
+
+is_loop_block(ast) =
+  ast.head === :block && length(ast.args) == 3 &&
+  ast.args[1] == Expr(:local, ast.args[3]) && Meta.isexpr(ast.args[2], :while)
+
+simultaneous_assignment(places, vals) =
+  # In a tuple, an assignment would become the field of a named tuple.
+  let as_value(val) = Meta.isexpr(val, :(=)) ? Expr(:block, val) : val
+    Expr(:(=), Expr(:tuple, places...), Expr(:tuple, map(as_value, vals)...))
+  end
+
+named_function(name, params, body) =
+  Expr(:let, Expr(:block),
+       Expr(:block,
+            Expr(:local, Expr(:(=), Expr(:call, name, params...), Expr(:block, current_loc[], body))),
+            name))
+
+#=
+Julia only compiles some of the toplevel forms, e.g., not the ones that define functions
+or globals, so their loops would be slow. The inits are outside of the scope of the loop,
+hence the arguments.
+=#
+loops_in_functions(ast) = ast
+loops_in_functions(ast::Expr) =
+  is_function(ast) ? ast :
+  ast.head === :let && Meta.isexpr(ast.args[2], :block) && is_loop_block(ast.args[2]) ?
+    let (state, inits) = ast.args[1].args
+      Expr(:call, Expr(:->, state, Expr(:block, ast.args[2])), map(loops_in_functions, inits.args)...)
+    end :
+    Expr(ast.head, map(loops_in_functions, ast.args)...)
+
+# Replaces the calls that are in tail position.
+loop_tail_calls(ast, loop, jump=Expr(:continue)) = ast
+loop_tail_calls(ast::Expr, loop, jump=Expr(:continue)) =
+  let in_tail(ast) = loop_tail_calls(ast, loop, jump),
+      (head, args) = (ast.head, ast.args)
+    is_iteration(ast, loop) ?
+      Expr(:block, simultaneous_assignment(loop.state, args[2:end]), jump) :
+    is_loop_block(ast) ? inner_loop_tail_calls(ast, loop) :
+    isempty(args) || (head === :let && shadows(loop.name, ast)) ? ast :
+    head in (:block, :let, :&&, :||) ? Expr(head, args[1:end-1]..., in_tail(args[end])) :
+    head in (:if, :elseif) ? Expr(head, args[1], map(in_tail, args[2:end])...) :
+    ast
+  end
+
+# The result of the inner loop is also the result of the outer one.
+inner_loop_tail_calls(ast, loop) =
+  let (declaration, inner, result) = ast.args,
+      (assignment, others...) = inner.args[2].args,
+      iteration = loop_tail_calls(assignment.args[2], loop, Expr(:symbolicgoto, loop.label))
+    Expr(:block,
+         declaration,
+         Expr(:while, true, Expr(:block, Expr(:(=), result, iteration), others...)),
+         result)
+  end
+
+# With any other number of arguments, the call must fail.
+is_iteration(ast, loop) =
+  ast.head === :call &&
+  ast.args[1] === loop.name &&
+  length(ast.args) - 1 == length(loop.state) &&
+  !any(arg -> Meta.isexpr(arg, (:..., :kw, :parameters)), ast.args)
+
+# Whether the expression uses the name, unless it is for another variable.
+refers_to(name, ast) = ast === name
+refers_to(name, ast::Expr) =
+  any(arg -> refers_to(name, arg),
+      ast.head === :let && shadows(name, ast) ? binding_inits(ast.args[1]) : ast.args)
+
+# Whether the expression might change the variable or create another in the same scope.
+redefines(name, ast) = false
+redefines(name, ast::Expr) =
+  ast.head === :let && shadows(name, ast) ?
+    any(init -> redefines(name, init), binding_inits(ast.args[1])) :
+    (ast.head in (:(=), :local, :global, :function) && binds(name, ast.args[1])) ||
+    any(arg -> redefines(name, arg), ast.args)
+
+# Whether the let has its own variable with that name.
+shadows(name, ast) =
+  let (bindings, body) = ast.args
+    any(binding -> binds(name, binding), let_bindings(bindings)) || declares_local(name, body)
+  end
+
+let_bindings(ast) = Meta.isexpr(ast, :block) ? ast.args : [ast]
+binding_inits(ast) =
+  [binding.args[2] for binding in let_bindings(ast) if Meta.isexpr(binding, :(=))]
+
+# Whether the place, or the definition, is for that name.
+binds(name, ast) = ast === name
+binds(name, ast::Expr) =
+  ast.head in (:(=), :call, :(::), :where, :...) ? binds(name, ast.args[1]) :
+  ast.head in (:tuple, :parameters) && any(arg -> binds(name, arg), ast.args)
+
+declares_local(name, ast) = false
+declares_local(name, ast::Expr) =
+  ast.head === :local ? any(arg -> binds(name, arg), ast.args) :
+  !creates_scope(ast) && any(arg -> declares_local(name, arg), ast.args)
+
+creates_scope(ast) =
+  ast.head in (:let, :for, :while, :try) || is_function(ast)
+
+is_function(ast) =
+  ast.head in (:function, :->) || (ast.head === :(=) && Meta.isexpr(ast.args[1], (:call, :where)))
+
+# Whether there are jumps written in Julia, e.g., (julia "return 1"), that are relative
+# to the function.
+has_jumps(ast, jumps=()) = false
+has_jumps(ast::Expr, jumps=(:return, :break, :continue)) =
+  ast.head in jumps ||
+  # Only a return can leave another loop.
+  let jumps = ast.head in (:for, :while) ? (:return,) : jumps
+    !is_function(ast) && any(arg -> has_jumps(arg, jumps), ast.args)
   end
 
 tojulia(::Val{:var"let*"}, (binds, body...), scope) =
