@@ -57,7 +57,13 @@ Julia, because the internal definitions are declared local to it (see definition
 struct LocalScope <: Scope
   parent::Scope
   defs::Dict{Symbol, Any}
+  syntaxes::Vector{Any} # The macros of syntax-rules in defs, which might be a few among thousands
+  parent_has_syntax::Bool # The parent cannot change while this scope is in use
 end
+
+LocalScope(parent, defs) = LocalScope(parent, defs, syntaxes_in(defs), has_syntax(parent))
+
+syntaxes_in(defs) = Any[def for def in Base.values(defs) if has_aliases(def)]
 
 Base.show(io::IO, scope::LocalScope) =
   begin
@@ -66,9 +72,18 @@ Base.show(io::IO, scope::LocalScope) =
     print_scope_defs(io, scope.defs)
   end
 
-# The places were already converted to Julia (see tojulia_var).
-new_local_scope(places, parent) =
-  LocalScope(parent, Dict{Symbol, Any}(name => variable for place in places for name in bound_names(place)))
+# The forms of the places are the ones that new_place converted to Julia. A variable might have
+# another name in Julia. In that case, the scope has both.
+new_local_scope(forms, places, parent) =
+  let defs = Dict{Symbol, Any}()
+    for (form, place) in zip(forms, places), (name, julia_name) in zip(place_names(form), bound_names(place))
+      name === julia_name || (defs[name] = Renamed(julia_name))
+      defs[julia_name] = variable
+    end
+    LocalScope(parent, defs)
+  end
+
+new_local_scope(parent) = new_local_scope((), (), parent)
 
 top_scope(s::ModuleScope) = s
 top_scope(s::LocalScope) = top_scope(s.parent)
@@ -95,11 +110,37 @@ correspond to a scope in Julia. All other definitions go to its parent.
 struct MacroScope{S<:Scope} <: Scope
   parent::S
   defs::Dict{Symbol, Any}
+  syntaxes::Vector{Any}
 end
 
-Base.show(io::IO, s::MacroScope) = show(io, s.parent)
+MacroScope(parent, defs) = MacroScope(parent, defs, syntaxes_in(defs))
 
-top_scope(s::MacroScope) = top_scope(s.parent)
+#=
+Hygiene. The names that a macro of syntax-rules inserts in its expansion are replaced by
+aliases, which are new names. When the expansion defines a variable with an alias, it is
+different from all others. Otherwise, the alias is free, and it has the meaning that the
+original name has in the scope where the macro was defined, no matter where it is used.
+=#
+struct Alias
+  name::Symbol
+  scope::Scope
+end
+
+# The scope of the expansion of a macro of syntax-rules. All definitions go to its parent.
+struct AliasScope <: Scope
+  parent::Scope # Not a parameter, as each level of a recursive macro would be another type to compile
+  aliases::Dict{Symbol, Alias}
+end
+
+# The scopes that do not correspond to a scope in Julia.
+const TransparentScope = Union{MacroScope, AliasScope}
+
+with_parent(s::MacroScope, parent) = MacroScope(parent, s.defs)
+with_parent(s::AliasScope, parent) = AliasScope(parent, s.aliases)
+
+Base.show(io::IO, s::TransparentScope) = show(io, s.parent)
+
+top_scope(s::TransparentScope) = top_scope(s.parent)
 
 #=
 The scope of the Julia code that surrounds JiL code (see @jilLocal_str). Its variables are
@@ -116,15 +157,15 @@ top_scope(s::JuliaScope) = s.parent
 # In (global (def v init)), only v is global, not the definitions in init.
 value_scope(s::Scope) = s
 value_scope(s::GlobalScope{LocalScope}) = s.evaluated ? s : s.parent
-value_scope(s::MacroScope) = MacroScope(value_scope(s.parent), s.defs)
+value_scope(s::TransparentScope) = with_parent(s, value_scope(s.parent))
 
 global_form_scope(s::GlobalScope) = s
 global_form_scope(s::Union{ModuleScope, LocalScope}) = GlobalScope(s)
-global_form_scope(s::MacroScope) = MacroScope(global_form_scope(s.parent), s.defs)
+global_form_scope(s::TransparentScope) = with_parent(s, global_form_scope(s.parent))
 
 evaluated_scope(s::GlobalScope) = GlobalScope(s.parent, true)
 evaluated_scope(s::Union{ModuleScope, LocalScope}) = GlobalScope(s, true)
-evaluated_scope(s::MacroScope) = MacroScope(evaluated_scope(s.parent), s.defs)
+evaluated_scope(s::TransparentScope) = with_parent(s, evaluated_scope(s.parent))
 
 is_evaluated(s::ModuleScope) = false
 is_evaluated(s::GlobalScope) = s.evaluated || is_evaluated(s.parent)
@@ -133,8 +174,8 @@ is_evaluated(s::Scope) = is_evaluated(s.parent)
 # In Julia, try creates a scope.
 try_body_scope(s::Scope) = s
 try_body_scope(s::ModuleScope) = GlobalScope(s)
-try_body_scope(s::LocalScope) = new_local_scope([], s)
-try_body_scope(s::MacroScope) = MacroScope(try_body_scope(s.parent), s.defs)
+try_body_scope(s::LocalScope) = new_local_scope(s)
+try_body_scope(s::TransparentScope) = with_parent(s, try_body_scope(s.parent))
 
 # Joins the scopes created between outer and inner that are just one scope in Julia.
 join_scopes(inner, outer) =
@@ -169,9 +210,14 @@ const undefined = Undefined()
 struct DeclaredGlobal end
 const declared_global = DeclaredGlobal()
 
+# The binding of a variable that has another name in Julia (see new_name).
+struct Renamed
+  name::Symbol
+end
+
 declare_global!(name, scope) = nothing
 declare_global!(name, scope::LocalScope) = add_binding!(name, declared_global, scope)
-declare_global!(name, scope::MacroScope) = declare_global!(name, scope.parent)
+declare_global!(name, scope::TransparentScope) = declare_global!(name, scope.parent)
 
 # Whether the name was already defined, thus not requiring a declaration.
 is_declared(name, scope) = true
@@ -179,7 +225,7 @@ is_declared(name, scope::LocalScope) =
   let def = get(scope.defs, name, undefined)
     def !== undefined && isnothing(macro_or_nothing(def))
   end
-is_declared(name, scope::MacroScope) = is_declared(name, scope.parent)
+is_declared(name, scope::TransparentScope) = is_declared(name, scope.parent)
 
 #=
 An internal definition introduces a variable in its scope, even when there is another
@@ -196,7 +242,7 @@ definition(place, scope, make_ast) =
 
 declare(ast, declared, scope) = declared ? ast : Expr(:local, ast)
 declare(ast, declared, scope::GlobalScope{ModuleScope}) = Expr(:global, ast)
-declare(ast, declared, scope::MacroScope) = declare(ast, declared, scope.parent)
+declare(ast, declared, scope::TransparentScope) = declare(ast, declared, scope.parent)
 
 get_binding(name, scope::ModuleScope) =
   get(scope.defs, name) do
@@ -274,6 +320,63 @@ add_binding!(name, init, scope::MacroScope) = begin
 end
 islocal(name, scope::MacroScope) = islocal(name, scope.parent)
 
+add_binding!(name, init, scope::AliasScope) = add_binding!(name, init, scope.parent)
+get_binding(name, scope::AliasScope) =
+  let alias = free_alias(name, scope)
+    isnothing(alias) ?
+      get_binding(name, scope.parent) :
+      get_binding(alias.name, alias.scope)
+  end
+islocal(name, scope::AliasScope) = islocal(name, scope.parent)
+
+#=
+Whether the scope is inside an expansion of syntax-rules or has local macros defined by it. If
+not, there are no aliases nor renamed variables. As most programs are like that, looking for them
+for each name just made the conversion slower, e.g., three times in 800 nested lets.
+=#
+has_syntax(scope::Union{ModuleScope, JuliaScope}) = false
+has_syntax(scope::GlobalScope) = has_syntax(scope.parent)
+has_syntax(scope::LocalScope) = scope.parent_has_syntax || !isempty(scope.syntaxes)
+has_syntax(scope::MacroScope) = !isempty(scope.syntaxes) || has_syntax(scope.parent)
+has_syntax(scope::AliasScope) = true
+
+# What the name means when it is an alias that is not a variable, or nothing otherwise.
+free_alias(name, scope::Union{ModuleScope, JuliaScope}) = nothing
+free_alias(name, scope::Union{LocalScope, MacroScope}) =
+  !has_syntax(scope) || haskey(scope.defs, name) ? nothing : free_alias(name, scope.parent)
+free_alias(name, scope::GlobalScope) = free_alias(name, scope.parent)
+free_alias(name, scope::AliasScope) =
+  !haskey(scope.aliases, name) ? free_alias(name, scope.parent) :
+  is_local(name, scope.parent) ? nothing :
+  let alias = scope.aliases[name] # which might be the name of another alias
+    something(free_alias(alias.name, alias.scope), alias)
+  end
+
+# The name and the scope that give it a meaning.
+resolved(name, scope) = something(free_alias(name, scope), Alias(name, scope))
+
+# The name as it was written, for all uses that do not depend on variables, e.g., data and fields.
+base_name(name, scope::Union{ModuleScope, JuliaScope}) = name
+base_name(name, scope) = has_syntax(scope) ? base_name(name, scope.parent) : name
+base_name(name, scope::AliasScope) =
+  haskey(scope.aliases, name) ?
+    base_name(scope.aliases[name].name, scope.aliases[name].scope) :
+    base_name(name, scope.parent)
+
+all_aliases(scope::Union{ModuleScope, JuliaScope}) = Dict{Symbol, Alias}()
+all_aliases(scope) = all_aliases(scope.parent)
+all_aliases(scope::AliasScope) = merge(all_aliases(scope.parent), scope.aliases)
+
+# The form with the names as they were written.
+unaliased(form, scope) = has_syntax(scope) ? map_names(name -> base_name(name, scope), form) : form
+
+map_names(f, form) = form
+map_names(f, form::Symbol) = f(form)
+map_names(f, form::Sourced) = sourced(map_names(f, unsourced(form)), sourced_loc(form))
+map_names(f, form::Cons) = prepend([map_names(f, e) for e in form], nil)
+map_names(f, form::Pair) = cons(map_names(f, form.car), map_names(f, form.cdr))
+map_names(f, form::Vector) = vector_from(Any[map_names(f, e) for e in form])
+
 #=
 Defined macros need to be registered so that we know what to do when they are called.
 =#
@@ -292,13 +395,35 @@ struct JiLSymbolMacro
   mod::Module
   name::Symbol
   body::Any
+  aliases::Dict{Symbol, Alias} # The ones that might be in the body
 end
 
 Base.show(io::IO, m::JiLSymbolMacro) =
   println(io, "(symbol-macro $(m.name) $(m.body))")
 
+# A macro defined by syntax-rules (see SyntaxRules.jl). In a local scope, there is no Julia macro.
+struct JiLSyntax{R}
+  mod::Module
+  name::Symbol # of the Julia macro
+  base::Symbol # The name that was written
+  rules::R
+end
+
+Base.show(io::IO, m::JiLSyntax) =
+  println(io, "(define-syntax $(m.base) $(m.rules))")
+
+add_binding!(name, init::Union{JiLSyntax, JiLSymbolMacro}, scope::LocalScope) = begin
+  has_aliases(init) && push!(scope.syntaxes, init)
+  scope.defs[name] = init
+end
+
+# Whether the expansion might refer to variables of the scope where the macro was defined.
+has_aliases(def) = false
+has_aliases(def::JiLSyntax) = true
+has_aliases(def::JiLSymbolMacro) = !isempty(def.aliases)
+
 macro_or_nothing(def) = nothing
-macro_or_nothing(def::Union{JiLMacro, JiLSymbolMacro}) = def
+macro_or_nothing(def::Union{JiLMacro, JiLSymbolMacro, JiLSyntax}) = def
 
 ######################################################
 # The fundamental operation is the conversion to Julia
@@ -357,26 +482,27 @@ tojulia(form::Sourced, scope) =
 tojulia(op::Sourced, args, scope) = # compound form in operator position
   tojulia(unsourced(op), args, scope)
 
-tojulia_var(form::Sourced, scope) = tojulia_var(unsourced(form), scope)
-
 #=
 The names defined by a form of a body. These need to be known before converting the
 body because a variable might be assigned by a form (e.g., in a function) that is before
-its definition. The ones defined by other macros are only known after converting the form.
+its definition. The ones defined by other macros are only known after converting the form, except
+for the macros of syntax-rules, which are expanded before (see expanded_forms).
 =#
 defined_names(form, scope) = Symbol[]
 defined_names(form::Sourced, scope) = defined_names(unsourced(form), scope)
 defined_names(form::Cons, scope) =
-  let op = form.head,
+  let op = operator_name(form.head, scope),
       args = form.tail,
-      is_jil_macro() = get_binding(op, scope) === get(JiL_scope.defs, op, nothing),
+      is_jil_macro() = get_binding(form.head, scope) === get(JiL_scope.defs, op, nothing),
       all_names(forms) = collect(Symbol, Iterators.flatmap(form -> defined_names(form, scope), forms)),
       clauses(args) = Iterators.filter(clause -> clause isa Cons, Iterators.map(unsourced, args))
     isempty(args) ? Symbol[] :
     op in (:begin, :if) || (op in (:when, :unless) && is_jil_macro()) ? all_names(args) :
     op === :cond && is_jil_macro() ? all_names(Iterators.flatten(clauses(args))) :
     op === :def || (op === :define && is_jil_macro()) ? signature_names(args.head) :
-    op === :var"define-values" && is_jil_macro() ? place_names(args.head) :
+    op === :var"def-values" || (op === :var"define-values" && is_jil_macro()) ? place_names(args.head) :
+    # The other forms are only definitions at toplevel
+    op in (:defconst, :struct, :var"mutable-struct", :type) && is_global(scope) ? signature_names(args.head) :
     Symbol[]
   end
 
@@ -389,15 +515,53 @@ place_names(place::Cons) =
   place.head === :(::) ? place_names(place.tail.head) :
   collect(Symbol, Iterators.flatmap(place_names, place))
 
+operator_name(op, scope) = op
+operator_name(op::Symbol, scope) = resolved(op, scope).name
+
 signature_names(sig) = Symbol[]
 signature_names(sig::Symbol) = [sig]
 signature_names(sig::Sourced) = signature_names(unsourced(sig))
 signature_names(sig::Cons) = is_place(sig) ? place_names(sig) : signature_names(sig.head)
 signature_names(sig::Pair) = signature_names(sig.car)
 
-announce_definitions!(forms, scope) =
+announce_definitions!(forms, scope) = begin
   for form in forms, name in defined_names(form, scope)
-    announce!(tojulia_var(name, scope), scope)
+    announce!(defined_place!(name, scope), scope)
+  end
+  if !is_global(scope)
+    # In a body, the macros can also be used by the forms that are before them, e.g., in functions.
+    foreach(form -> announce_syntax!(form, scope), forms)
+  elseif has_syntax(scope)
+    foreach(form -> announce_unknown!(form, scope), forms)
+  end
+end
+
+#=
+In a module, the names given to a macro might be the ones that it defines, e.g., in (@enum Color red).
+Thus, the ones that do not exist in the module of the template are from the module that uses it.
+=#
+announce_unknown!(form, scope) = nothing
+announce_unknown!(form::Sourced, scope) = announce_unknown!(unsourced(form), scope)
+announce_unknown!(form::Cons, scope) =
+  if operator_name(form.head, scope) === :begin
+    foreach(form -> announce_unknown!(form, scope), form.tail)
+  elseif is_macro_name(form.head, scope)
+    map_names(form.tail) do name
+      define_unknown!(name, scope)
+      name
+    end
+  end
+
+is_macro_name(op, scope) = false
+is_macro_name(op::Symbol, scope) =
+  startswith(String(operator_name(op, scope)), '@') || !isnothing(macro_or_nothing(get_binding(op, scope)))
+
+define_unknown!(name, scope) =
+  let alias = free_alias(name, scope)
+    isnothing(alias) || may_be_local(alias.name, alias.scope) ||
+      top_scope(alias.scope).mod === top_scope(scope).mod ||
+      Base.invokelatest(isdefined, top_scope(alias.scope).mod, alias.name) ||
+      set_alias!(name, Alias(alias.name, top_scope(scope)), scope)
   end
 
 announce!(name, scope::LocalScope) =
@@ -405,7 +569,7 @@ announce!(name, scope::LocalScope) =
 # In a module, the name might have a meaning that is still needed, e.g., as a macro.
 announce!(name, scope::ModuleScope) =
   isnothing(get_binding(name, scope)) && add_binding!(name, undefined, scope)
-announce!(name, scope::MacroScope) =
+announce!(name, scope::TransparentScope) =
   announce!(name, scope.parent)
 announce!(name, scope::GlobalScope) =
   announce!(name, top_scope(scope))
@@ -423,7 +587,7 @@ statement_loc(form::List) = loc_or_current(form)
 tojulia_body(forms, scope) =
   let res = Any[]
     announce_definitions!(forms, scope)
-    for form in forms
+    for form in expanded_forms(forms, scope)
       let l = statement_loc(form)
         isnothing(l) || push!(res, l)
         push!(res, tojulia(form, scope))
@@ -485,7 +649,13 @@ tojulia_expansion(form, scope) =
 # Syntax checking
 
 syntax_error(msg) =
-  error("$msg, at $(current_loc[].file):$(current_loc[].line)")
+  error("$(written_names(msg)), at $(current_loc[].file):$(current_loc[].line)")
+
+# Without the gensyms of the aliases, which might be nested, e.g., ####x#1#2
+written_names(msg) =
+  let new = replace(msg, r"##([^#\s()]+)#\d+" => s"\1")
+    new == msg ? msg : written_names(new)
+  end
 
 checked_args(op, args, n) =
   length(args) == n ?
@@ -512,7 +682,7 @@ tojulia(form::AbstractString, scope) = form
 
 tojulia(form::Nil, scope) = form
 
-tojulia(form::Array, scope) = strip_sourced(form)
+tojulia(form::Array, scope) = strip_sourced(unaliased(form, scope))
 
 export Keyword
 """
@@ -531,29 +701,131 @@ from a symbol being evaluated. Only in latter should we attempt to expand symbol
 We are not considering the CL exception of generalized assignment of symbol macros.
 =#
 
+# A place that already exists, e.g., the one of a set!
+tojulia_var(form, scope) = tojulia_place(form, scope, reference_name)
+# The place of a variable in a new scope, e.g., of a let or of a function
+new_place(form, scope) = tojulia_place(form, scope, new_name)
+# The place that always has the name that was written, e.g., the one of a field
+written_place(form, scope) = tojulia_place(form, scope, base_name)
+# The place of a definition
+defined_place!(form, scope) = tojulia_place(form, scope, defined_name!)
+
 # The dots are not special, as they are a legitimate character of the names in Scheme.
-tojulia_var(form::Symbol, scope) =
+tojulia_place(form::Symbol, scope, julia_name) =
   form === :_ ?
     :_x :
-    form
+    julia_name(form, scope)
 
 #=
 Besides variables, there are other places that can be defined or assigned: variables with a
 type, as in (:: x Int), fields of objects, as in (. p x), and lists of places, as in let-values.
 =#
-tojulia_var(form::Nil, scope) = Expr(:tuple)
-tojulia_var(form::Cons, scope) =
+tojulia_place(form::Sourced, scope, julia_name) = tojulia_place(unsourced(form), scope, julia_name)
+tojulia_place(form::Nil, scope, julia_name) = Expr(:tuple)
+tojulia_place(form::Cons, scope, julia_name) =
   form.head === :(.) ? tojulia(form, scope) :
   # Otherwise, it would be a list of two places, the first one named ...
   form.head === :(...) ? syntax_error("$form is not a variable") :
   form.head === :(::) ?
     let (name, type) = checked_args(:(::), form.tail, 2)
       name isa Symbol || syntax_error("$name is not a variable")
-      Expr(:(::), tojulia_var(name, scope), tojulia(type, scope))
+      Expr(:(::), tojulia_place(name, scope, julia_name), tojulia(type, scope))
     end :
-    Expr(:tuple, [tojulia_var(place, scope) for place in form]...)
-tojulia_var(form, scope) =
+    Expr(:tuple, [tojulia_place(place, scope, julia_name) for place in form]...)
+tojulia_place(form, scope, julia_name) =
   syntax_error("$form is not a variable")
+
+#=
+The names in Julia. The expansion of a local macro of syntax-rules might refer to a variable
+that is shadowed where the macro is used, as in
+
+  (let ((x 1))
+    (let-syntax ((outer-x (syntax-rules () ((_) x))))
+      (let ((x 2)) (outer-x))))
+
+This is not possible in Julia, so the variables that would shadow others needed by the macros
+have another name.
+=#
+new_name(name, scope) = has_syntax(scope) && is_used_by_syntax(name, scope) ? gensym(name) : name
+
+is_used_by_syntax(name, scope::Union{ModuleScope, JuliaScope}) = false
+is_used_by_syntax(name, scope) = is_used_by_syntax(name, scope.parent)
+is_used_by_syntax(name, scope::Union{LocalScope, MacroScope}) =
+  any(def -> uses_local(def, name), scope.syntaxes) || is_used_by_syntax(name, scope.parent)
+
+# In a module, the name is always the one that was written.
+defined_name!(name, scope) =
+  is_global(scope) ?
+    let base = base_name(name, scope)
+      base === name || set_alias!(name, Alias(base, top_scope(scope)), scope)
+      base
+    end :
+    defined_name!(name, scope.parent)
+defined_name!(name, scope::LocalScope) =
+  haskey(scope.defs, name) ? julia_name(scope.defs[name], name) :
+  let new = new_name(name, scope)
+    new === name || add_binding!(name, Renamed(new), scope)
+    new
+  end
+
+# After a definition in the module, that is what the alias means.
+set_alias!(name, alias, scope) = set_alias!(name, alias, scope.parent)
+set_alias!(name, alias, scope::AliasScope) =
+  haskey(scope.aliases, name) ?
+    scope.aliases[name] = alias :
+    set_alias!(name, alias, scope.parent)
+
+julia_name(def, name) = name
+julia_name(def::Renamed, name) = def.name
+
+reference_name(name, scope) =
+  let alias = free_alias(name, scope)
+    isnothing(alias) ? variable_name(name, scope) : alias_reference(alias, scope)
+  end
+
+variable_name(name, scope::Union{ModuleScope, JuliaScope}) = name
+variable_name(name, scope) = variable_name(name, scope.parent)
+variable_name(name, scope::LocalScope) =
+  !has_syntax(scope) ? name :
+  haskey(scope.defs, name) ? julia_name(scope.defs[name], name) : variable_name(name, scope.parent)
+
+# In a local scope, a variable of the user might have the same name as the global one.
+alias_reference(alias, scope) =
+  let mod = top_scope(alias.scope).mod
+    may_be_local(alias.name, alias.scope) ? visible_name(alias, scope) :
+    mod === top_scope(scope).mod && is_toplevel(scope) ? alias.name :
+    GlobalRef(mod, alias.name)
+  end
+
+# Not all variables can have another name, e.g., the keyword parameters cannot.
+visible_name(alias, scope) =
+  let name = variable_name(alias.name, alias.scope)
+    is_hidden(name, local_owner(alias.name, alias.scope), scope) &&
+      syntax_error("The variable $(alias.name) needed by the macro is hidden by another one, e.g., a keyword parameter")
+    name
+  end
+
+# Whether there is another variable with that name in Julia, between the scope and the one that has those bindings.
+is_hidden(name, owner, scope::Union{ModuleScope, JuliaScope}) = false
+is_hidden(name, owner, scope) = is_hidden(name, owner, scope.parent)
+is_hidden(name, owner, scope::LocalScope) =
+  scope.defs !== owner && (has_variable(name, scope) || is_hidden(name, owner, scope.parent))
+
+has_variable(name, scope) =
+  haskey(scope.defs, name) &&
+  isnothing(macro_or_nothing(scope.defs[name])) &&
+  julia_name(scope.defs[name], name) === name
+
+may_be_local(name, scope) = is_local(name, scope) || is_in_julia(scope)
+
+# Whether there are Julia variables that are not known.
+is_in_julia(scope::ModuleScope) = false
+is_in_julia(scope::JuliaScope) = true
+is_in_julia(scope) = is_in_julia(scope.parent)
+
+is_toplevel(scope) = false
+is_toplevel(scope::ModuleScope) = true
+is_toplevel(scope::TransparentScope) = is_toplevel(scope.parent)
 
 # Whether the form can only be a place, as the other lists might also be, e.g., signatures.
 is_place(form) = form isa Symbol || (form isa Cons && form.head in (:(.), :(::)))
@@ -574,15 +846,16 @@ tojulia(form::Symbol, scope) =
   tojulia_var_bound_to(form, get_binding(form, scope), scope)
 
 tojulia_var_bound_to(form, init::JiLSymbolMacro, scope) =
-  tojil_macrocall(init, (), scope)
+  tojil_macrocall(init, (), isempty(init.aliases) ? scope : AliasScope(scope, init.aliases))
 
 # The names shared with Base need to be translated, unless they are local variables or
 # the module has its own definition, which might even be, e.g., (def round (. Base round)).
 tojulia_var_bound_to(form, init::Any, scope) =
-  let var = tojulia_var(form, scope)
-    form in names_shared_with_base &&
-    !is_local_variable(form, scope) &&
-    !owns_binding(top_scope(scope).mod, form) ?
+  let var = tojulia_var(form, scope),
+      (; name, scope) = resolved(form, scope)
+    name in names_shared_with_base &&
+    !is_local_variable(name, scope) &&
+    !owns_binding(top_scope(scope).mod, name) ?
       Expr(:call, jil_version_ref, var) :
       var
   end
@@ -606,7 +879,7 @@ is_local_variable(name, scope::LocalScope) =
   haskey(scope.defs, name) ?
     scope.defs[name] !== declared_global :
     is_local_variable(name, scope.parent)
-is_local_variable(name, scope::MacroScope) = is_local_variable(name, scope.parent)
+is_local_variable(name, scope::TransparentScope) = is_local_variable(name, scope.parent)
 is_local_variable(name, scope) = false
 
 owns_binding(mod, name) =
@@ -623,14 +896,24 @@ Many Julia macros analyze their arguments. Thus, the names there cannot be trans
 except the ones inside calls, because these are meant to be evaluated. Likewise, the
 definitions cannot be wrapped in declarations, except in blocks, for the same reason.
 =#
-plain_argument(arg) = arg
-plain_argument(form::Expr) =
-  form.head === :call && form.args[1] == jil_version_ref ? form.args[2] :
+plain_argument(arg, is_name=ref -> true) = arg
+# The names inserted by syntax-rules
+plain_argument(ref::GlobalRef, is_name=ref -> true) = is_name(ref) ? ref.name : ref
+plain_argument(form::Expr, is_name=ref -> true) =
+  form.head === :call && form.args[1] == jil_version_ref ? plain_argument(form.args[2], is_name) :
   form.head in (:local, :global) ? (form.args[1] isa Expr ? form.args[1] : form) :
-  form.head in (:tuple, :vect, :(::)) ? Expr(form.head, map(plain_argument, form.args)...) :
+  form.head in (:tuple, :vect, :(::)) ? Expr(form.head, map(arg -> plain_argument(arg, is_name), form.args)...) :
   form.head === :block ?
-    Expr(:block, [is_declaration(arg) ? arg : plain_argument(arg) for arg in form.args]...) :
+    Expr(:block, [is_declaration(arg) ? arg : plain_argument(arg, is_name) for arg in form.args]...) :
     form
+
+# Whether the name has the same meaning as the reference or, as in (@enum Color red), does not have any.
+is_plain_name(ref, scope) =
+  let mod = top_scope(scope).mod
+    ref.mod === mod ?
+      !may_be_local(ref.name, scope) :
+      !Base.invokelatest(isdefined, ref.mod, ref.name)
+  end
 
 is_declaration(form) = false
 is_declaration(form::Expr) = form.head in (:local, :global)
@@ -645,11 +928,15 @@ tojulia(op::Union{Cons, GlobalRef}, args, scope) = # higher-order code
 # Special forms are the methods for the type of the operator, e.g., Val{:if}. The others do
 # not use Val because Julia would compile the conversion again for each operator.
 tojulia(op::Symbol, args, scope) =
-  String(op)[1] == '@' ? #julia macro
-    tojulia_macrocall(op, args, scope) :
-  op in special_forms && !is_shadowed(op, scope) ?
-    tojulia(Val(op), args, scope) :
-    to_julia_op_bound_to(op, get_binding(op, scope), args, scope)
+  # The meaning of an alias is the one of another name, in another scope
+  let meaning = resolved(op, scope),
+      name = meaning.name
+    String(name)[1] == '@' ? #julia macro
+      tojulia_macrocall(name, tojulia(op, scope), args, scope) :
+    name in special_forms && !is_shadowed(name, meaning.scope) ?
+      tojulia(Val(name), args, scope) :
+      to_julia_op_bound_to(op, get_binding(op, scope), args, scope)
+  end
 
 # These look like functions, so the ones defined by the user are used instead.
 const function_forms = (:(=), :values, :vect, :tuple)
@@ -668,6 +955,7 @@ is_local(name, scope::LocalScope) =
     scope.defs[name] !== declared_global :
     is_local(name, scope.parent)
 is_local(name, scope::MacroScope) = haskey(scope.defs, name) || is_local(name, scope.parent)
+is_local(name, scope::AliasScope) = is_local(name, scope.parent)
 is_local(name, scope::GlobalScope) = !scope.evaluated && is_local(name, scope.parent)
 
 # The JiL module also defines functions with these names, for their higher-order uses.
@@ -681,7 +969,7 @@ check_redefinition(name, scope) =
   name in special_forms && !(name in function_forms) && (is_global(scope) || !(name in toplevel_forms)) &&
     syntax_error("$name is a special form, so it cannot be redefined")
 
-to_julia_op_bound_to(op, init::JiLMacro, args, scope) =
+to_julia_op_bound_to(op, init::Union{JiLMacro, JiLSyntax}, args, scope) =
   tojil_macrocall(init, args, scope)
 
 to_julia_op_bound_to(op, init::Any, args, scope) =
@@ -701,17 +989,17 @@ const undefining_macros = Symbol.(("@macroexpand", "@macroexpand1", "@test_throw
 
 macro_arguments_scope(op, scope) =
   op in toplevel_macros ? evaluated_scope(scope) :
-  op in scoped_macros ? new_local_scope([], scope) :
+  op in scoped_macros ? new_local_scope(scope) :
   scope
 
-tojulia_macrocall(op, args, scope) =
+tojulia_macrocall(op, julia_op, args, scope) =
   let args = tojulia_vector(args, macro_arguments_scope(op, scope)),
       is_toplevel = op in toplevel_macros,
       # The toplevel macros define the names themselves, maybe in another module
       globals = is_toplevel ? Symbol[] : collect(Symbol, Iterators.flatmap(global_names, args)),
-      call(args) = Expr(:macrocall, tojulia(op, scope), current_loc[],
+      call(args) = Expr(:macrocall, julia_op, current_loc[],
                         # An isolated name might not be a variable, e.g., in (@isdefined floor)
-                        map(plain_argument ∘ plain_assignment, args)...),
+                        map(arg -> plain_argument(plain_assignment(arg), ref -> is_plain_name(ref, scope)), args)...),
       # Macros such as @inline and @kwdef need the definition itself
       ast = is_toplevel || isempty(args) || !is_documented(args[end]) ?
               call(args) :
@@ -725,7 +1013,7 @@ tojulia_macrocall(op, args, scope) =
 tojulia_functioncall(op, args, scope) =
   let f = tojulia(op, scope),
       args = tojulia_vector(args, scope)
-    Expr(:call, is_comparison(op) && needs_chaining(args) ? Expr(:call, variadic_ref, f) : f, args...)
+    Expr(:call, is_comparison(operator_name(op, scope)) && needs_chaining(args) ? Expr(:call, variadic_ref, f) : f, args...)
   end
 
 is_comparison(op) = false
@@ -737,7 +1025,7 @@ is_splat(arg) = Meta.isexpr(arg, :(...))
 
 
 tojulia(::Val{:(.)}, (inst, field), scope) =
-  Expr(:(.), tojulia(inst, scope), QuoteNode(field))
+  Expr(:(.), tojulia(inst, scope), QuoteNode(unaliased(field, scope)))
 
 # In Julia, a type declaration or assertion, depending on the context.
 tojulia(::Val{:(::)}, args, scope) =
@@ -747,7 +1035,7 @@ tojulia(::Val{:(...)}, (name,), scope) =
   Expr(:(...), tojulia(name, scope))
 
 tojulia(::Val{:kw}, (name, init), scope) =
-  Expr(:kw, tojulia_var(name, scope), tojulia(init, scope))
+  Expr(:kw, written_place(name, scope), tojulia(init, scope))
 
 tojulia_vector(val, scope) =
   [tojulia(e, scope) for e in val]
@@ -757,7 +1045,7 @@ tojulia_tuple(val, scope) =
 
 # Quoted forms become runtime data, so they must not carry source locations.
 tojulia(::Val{:quote}, (expr,), scope) =
-  QuoteNode(strip_sourced(expr))
+  QuoteNode(strip_sourced(unaliased(expr, scope)))
 
 tojulia(::Val{:quasiquote}, (expr, ), scope) =
   tojulia(expand_quasiquote(list(:quasiquote, expr)), scope)
@@ -788,25 +1076,26 @@ tojulia(::Val{:tuple}, args, scope) =
 # The parameters and the body of a function, in a scope of their own, so that all
 # definitions there are local, even when there are no parameters.
 function_parameters(parameters, body, scope) =
-  let (params, body, body_scope) = tojulia_parameters(parameters, body, new_local_scope([], scope)),
+  let (params, body, body_scope) = tojulia_parameters(parameters, body, new_local_scope(scope)),
       body_scope = join_scopes(body_scope, scope)
     announce_definitions!((body,), body_scope)
     params, body, body_scope
   end
 
 # To handle (lambda foo (cons 1 foo)) and (lambda (foo . bar) (cons foo bar))  
-tojulia_parameters(name::Symbol, body, scope) =
+# The names in Julia are the ones computed by the function.
+tojulia_parameters(name::Symbol, body, scope, julia_name=new_name) =
   let (param, body, scope) = tojulia_parameter(Val(:(...)), (name, ), body, scope)
     [param], list(:let, list(list(name, list(list_ref, list(:(...), name)))), body), scope
   end
 
-tojulia_parameters(parameters::Pair, body, scope) =
+tojulia_parameters(parameters::Pair, body, scope, julia_name=new_name) =
   let (param, body, scope) = tojulia_parameter(unsourced(parameters.car), body, scope),
       (params, body, scope) = tojulia_parameters(parameters.cdr, body, scope)
     ([param, params...], body, scope)
   end
 
-tojulia_parameters(parameters, body, scope) =
+tojulia_parameters(parameters, body, scope, julia_name=new_name) =
   isempty(parameters) ?
     ([], body, scope) :
     let p = unsourced(parameters.head),
@@ -816,49 +1105,50 @@ tojulia_parameters(parameters, body, scope) =
             (param, body, scope) = tojulia_parameter(p, body, scope)
           ([param, params...], body, scope)
         end :
-        let (param, body, scope) = tojulia_parameter(p, body, scope),
-            (params, body, scope) = tojulia_parameters(ps, body, scope)
+        let (param, body, scope) = tojulia_parameter(p, body, scope, julia_name),
+            (params, body, scope) = tojulia_parameters(ps, body, scope, julia_name)
           ([param, params...], body, scope)
         end
     end
 
-tojulia_parameter(name::Symbol, body, scope) =
-  let place = tojulia_var(name, scope)
-    place, body, new_local_scope([place], scope)
+tojulia_parameter(name::Symbol, body, scope, julia_name=new_name) =
+  let place = tojulia_place(name, scope, julia_name)
+    place, body, new_local_scope([name], [place], scope)
   end
 
 const parameter_forms = (:(...), :(::), :kw, :parameters)
 
-tojulia_parameter(p, body, scope) =
+tojulia_parameter(p, body, scope, julia_name=new_name) =
   p isa Cons && p.head in parameter_forms ?
-    tojulia_parameter(Val(p.head), p.tail, body, scope) :
+    tojulia_parameter(Val(p.head), p.tail, body, scope, julia_name) :
     syntax_error("$p is not a parameter")
 
-tojulia_parameter(::Val{:(...)}, (name,), body, scope) =
-  let place = tojulia_var(name, scope)
-    Expr(:(...), place), body, new_local_scope([place], scope)
+tojulia_parameter(::Val{:(...)}, (name,), body, scope, julia_name=new_name) =
+  let place = new_place(name, scope)
+    Expr(:(...), place), body, new_local_scope([name], [place], scope)
   end
 
-tojulia_parameter(::Val{:kw}, (name, init), body, scope) =
-  let place = tojulia_var(name, scope)
-    Expr(:kw, place, default_value(init, scope)), body, new_local_scope([place], scope)
+tojulia_parameter(::Val{:kw}, (name, init), body, scope, julia_name) =
+  let place = tojulia_place(name, scope, julia_name)
+    Expr(:kw, place, default_value(init, scope)), body, new_local_scope([name], [place], scope)
   end
 
 # Julia moves the default value to another method. Thus, its definitions need their own scope.
 default_value(init, scope) =
-  let scope = new_local_scope([], scope),
+  let scope = new_local_scope(scope),
       value = tojulia(init, scope)
     isempty(scope.defs) ? value : Expr(:let, Expr(:block), Expr(:block, value))
   end
 
-tojulia_parameter(::Val{:parameters}, parameters, body, scope) =
-  let (params, body, scope) = tojulia_parameters(parameters, body, scope)
+# The names of the keyword parameters are the ones used in the calls.
+tojulia_parameter(::Val{:parameters}, parameters, body, scope, julia_name) =
+  let (params, body, scope) = tojulia_parameters(parameters, body, scope, base_name)
     Expr(:parameters, params...), body, scope
   end
 
-tojulia_parameter(::Val{:(::)}, (name, type), body, scope) =
-  let place = tojulia_var(name, scope)
-    Expr(:(::), place, tojulia(type, scope)), body, new_local_scope([place], scope)
+tojulia_parameter(::Val{:(::)}, (name, type), body, scope, julia_name) =
+  let place = tojulia_place(name, scope, julia_name)
+    Expr(:(::), place, tojulia(type, scope)), body, new_local_scope([name], [place], scope)
   end
 
 # Anonymous functions
@@ -887,28 +1177,27 @@ tojulia(::Val{:lambda}, (parameters, body...), scope) =
 # Definitions
 # The first location gives the method its line (the def form); the second
 # gives the body statement its own line.
-tojulia_method(name, params, body, body_scope, scope) =
-  let jname = tojulia_var(name, scope)
-    Expr(:(=),
-         Expr(:call, jname, params...),
-         Expr(:block, current_loc[], loc_or_current(body),
-              with_def(() -> tojulia(body, body_scope),
-                       jname isa Symbol ? jname : name)))
-  end
+tojulia_method(jname, name, params, body, body_scope) =
+  Expr(:(=),
+       Expr(:call, jname, params...),
+       Expr(:block, current_loc[], loc_or_current(body),
+            with_def(() -> tojulia(body, body_scope), name)))
 
 function_definition(name::Symbol, parameters, body, scope) =
-  let (params, body, body_scope) = function_parameters(parameters, body, scope)
-    check_redefinition(name, scope)
-    definition(tojulia_var(name, scope), scope,
-               () -> tojulia_method(name, params, body, body_scope, scope))
+  let (params, body, body_scope) = function_parameters(parameters, body, scope),
+      base = base_name(name, scope),
+      jname = defined_place!(name, scope)
+    check_redefinition(base, scope)
+    definition(jname, scope,
+               () -> tojulia_method(jname, base, params, body, body_scope))
   end
 # Instead of a name, another signature, e.g., (def ((adder x) y) (+ x y))
 function_definition(sig, parameters, body, scope) =
   tojulia(list(:def, sig, list(:lambda, parameters, body)), scope)
 
 variable_definition(sig, init, scope) =
-  let val = tojulia(init, value_scope(scope)),
-      place = tojulia_var(sig, scope)
+  let place = defined_place!(sig, scope), # First, as the value might refer to it
+      val = tojulia(init, value_scope(scope))
     definition(place, scope, () -> :($place = $val))
   end
 
@@ -1004,7 +1293,7 @@ documented_macrocall(ast, documented_ast) =
 
 # To support define-values. Similar to def, but for several names.
 tojulia(::Val{:var"def-values"}, (places, expr), scope) =
-  let place = Expr(:tuple, [tojulia_var(place, scope) for place in places]...),
+  let place = Expr(:tuple, [defined_place!(place, scope) for place in places]...),
       val = tojulia(expr, value_scope(scope)),
       names = bound_names(place),
       undeclared = filter(name -> !is_declared(name, scope), names),
@@ -1023,7 +1312,7 @@ tojulia(::Val{:var"module-def"}, (mod, sig, body...), scope) =
   let (name, parameters) = (sig.head, sig.tail),
       (params, body, body_scope) = function_parameters(sig.tail, body_form(:var"module-def", body), scope)
     Expr(:(=),
-         Expr(:call, Expr(:., tojulia(mod, scope), QuoteNode(tojulia_var(name, scope))), params...),
+         Expr(:call, Expr(:., tojulia(mod, scope), QuoteNode(unaliased(name, scope))), params...),
          located_block([tojulia(body, body_scope)]))
   end
 
@@ -1054,8 +1343,8 @@ type_data(name_super, supers, scope) =
   end
 
 type_name(name, scope) = begin
-  check_redefinition(name, scope)
-  tojulia_var(name, scope)
+  check_redefinition(base_name(name, scope), scope)
+  defined_place!(name, scope)
 end
 
 struct_data(name::Symbol, slots, scope) =
@@ -1068,7 +1357,7 @@ struct_data(name_super, slots, scope) =
 
 # The name of the field, which might have a type, e.g., (:: x Int)
 struct_field(slot, scope) =
-  let place = tojulia_var(slot, scope)
+  let place = written_place(slot, scope)
     place isa Symbol || Meta.isexpr(place, :(::)) ?
       place :
       syntax_error("$slot is not a field")
@@ -1120,13 +1409,18 @@ find_or_create_JiL_scope(mod) =
 tojulia(::Val{:macro}, (name, params, forms...), scope) =
   let (doc, forms) = doc_and_forms(forms, 1),
       (juparams, body, body_scope) = function_parameters(params, body_form(:macro, forms), scope),
-      jname = tojulia_var(name, scope),
-      (macroname, newmacro) = julia_macro(jname, juparams, tojulia(body, body_scope))
-    check_redefinition(name, scope)
+      name = macro_name!(name, scope),
+      (macroname, newmacro) = julia_macro(base_name(name, scope), juparams, tojulia(body, body_scope))
+    check_redefinition(base_name(name, scope), scope)
     add_binding!(name, JiLMacro(top_scope(scope).mod, macroname, params, body), scope)
-    lift_macro!(newmacro, jname, macroname, doc, scope)
+    lift_macro!(newmacro, name, macroname, doc, scope)
     nothing
   end
+
+macro_name!(name, scope) = begin
+  name isa Symbol || syntax_error("$name is not the name of a macro")
+  is_global(scope) ? defined_name!(name, scope) : name
+end
 
 # The name and the definition of the Julia macro that implements a JiL macro. The name is
 # unique because there might be several macros with the same name, e.g., in different scopes.
@@ -1146,15 +1440,17 @@ lift_macro!(newmacro, name, macroname, doc, scope) = begin
   # as something else. It always waits for the end of the conversion of
   # the toplevel form, because the module would keep the name if the conversion failed.
   if is_global(scope)
-    lift!(:($name = $macroname), top_scope(scope))
-    isnothing(doc) || lift!(doc_call(doc, name), top_scope(scope))
+    let name = written_place(name, scope)
+      lift!(:($name = $macroname), top_scope(scope))
+      isnothing(doc) || lift!(doc_call(doc, name), top_scope(scope))
+    end
   end
 end
 
 # Whether the definitions in the scope go to the module.
 is_global(scope) = true
 is_global(scope::LocalScope) = false
-is_global(scope::MacroScope) = is_global(scope.parent)
+is_global(scope::TransparentScope) = is_global(scope.parent)
 
 #=
 As discussed previously, this does not address the case that, in general, JiL macro
@@ -1251,7 +1547,7 @@ expansion_call(expander, form, scope) =
 ###########################################
 
 tojulia(::Val{:macrolet}, (binds, body...), scope) =
-  let local_scope = new_local_scope([], scope)
+  let local_scope = new_local_scope(scope)
     for bind in binds
       tojulia(Val{:macro}(), bind, local_scope) # They are going to be lifted
     end
@@ -1264,10 +1560,13 @@ tojulia(::Val{:macrolet}, (binds, body...), scope) =
 tojulia(::Val{:var"symbol-macro"}, (name, forms...), scope) =
   let (doc, bodies) = doc_and_forms(forms, 1),
       (body,) = checked_args(:var"symbol-macro", bodies, 1),
-      jname = tojulia_var(name, scope),
-      (macroname, newmacro) = julia_macro(jname, (), tojulia(list(:quote, body), scope))
-    add_binding!(name, JiLSymbolMacro(top_scope(scope).mod, macroname, body), scope)
-    lift_macro!(newmacro, jname, macroname, doc, scope)
+      body = strip_sourced(body),
+      name = macro_name!(name, scope),
+      (macroname, newmacro) = julia_macro(base_name(name, scope), (), QuoteNode(body))
+    add_binding!(name,
+                 JiLSymbolMacro(top_scope(scope).mod, macroname, body, all_aliases(scope)),
+                 scope)
+    lift_macro!(newmacro, name, macroname, doc, scope)
     nothing
   end
 
@@ -1276,7 +1575,7 @@ tojulia(::Val{:var"symbol-macro"}, (name, forms...), scope) =
    (list x (let ((x 'bar)) x)))
 =#
 tojulia(::Val{:var"symbol-macrolet"}, (binds, body...), scope) =
-  let local_scope = new_local_scope([], scope)
+  let local_scope = new_local_scope(scope)
     for bind in binds
       tojulia(Val{:var"symbol-macro"}(), bind, local_scope) # They are going to be lifted
     end
@@ -1286,9 +1585,38 @@ tojulia(::Val{:var"symbol-macrolet"}, (binds, body...), scope) =
 
 # Globals
 tojulia(::Val{:global}, (form, ), scope) =
+  !is_global(scope) && any(name -> base_name(name, scope) !== name, global_form_names(form, scope)) ?
+    inserted_global(form, scope) :
+    written_global(form, scope)
+
+global_form_names(form::Symbol, scope) = [form]
+global_form_names(form, scope) = defined_names(form, scope)
+
+#=
+A global inserted by syntax-rules is not the variable of the user with the same name. As Julia does not allow
+both in the same scope, the global is declared before the toplevel form and assigned through its module.
+=#
+inserted_global(form, scope) =
+  let ast = written_global(form, new_local_scope(scope)),
+      name = global_name(ast),
+      declaration = Expr(:global, name),
+      in_scope(ast) = Expr(:let, Expr(:block), Expr(:block, ast)),
+      is_assignment = Meta.isexpr(ast, :global) && Meta.isexpr(ast.args[1], :(=)) && ast.args[1].args[1] === name
+    if ast == declaration
+      lift!(declaration, top_scope(scope))
+      nothing
+    elseif is_assignment
+      lift!(declaration, top_scope(scope))
+      in_scope(Expr(:(=), GlobalRef(top_scope(scope).mod, name), ast.args[1].args[2]))
+    else
+      in_scope(ast)
+    end
+  end
+
+written_global(form, scope) =
   map_definition(ast -> tojulia_global(ast, scope),
                  form isa Symbol ?
-                   tojulia_var(form, scope) :
+                   defined_place!(form, global_form_scope(scope)) :
                    plain_assignment(tojulia(form, global_form_scope(scope))))
 
 tojulia_global(ast, scope) =
@@ -1342,6 +1670,12 @@ tojulia(::Val{:set!}, args, scope) =
 
 assigned_place(var::Symbol, scope) =
   islocal(var, scope) ? var : GlobalRef(top_scope(scope).mod, var)
+assigned_place(var::GlobalRef, scope) =
+  let top = top_scope(scope)
+    var.mod === top.mod ?
+      assigned_place(var.name, top) :
+      Expr(:., var.mod, QuoteNode(var.name)) # Julia does not allow an assignment to the name itself
+  end
 assigned_place(var::Expr, scope) =
   var.head === :tuple ? Expr(:tuple, [assigned_place(arg, scope) for arg in var.args]...) :
   # In Julia, this would declare the type of the variable
@@ -1359,19 +1693,19 @@ tojulia(::Val{:let}, forms, scope) =
     tojulia_named_let(forms, scope) :
     let (binds, body...) = forms,
         (names, inits) = tojulia_bindings(binds, scope),
-        scope = new_local_scope(names, scope)
+        scope = new_local_scope(map(head, binds), names, scope)
       Expr(:let, simultaneous_assignment(names, inits), located_block(tojulia_body(body, scope)))
     end
 
 # The places and the initial values.
 tojulia_bindings(binds, scope) =
-  [tojulia_var(head(bind), scope) for bind in binds],
+  [new_place(head(bind), scope) for bind in binds],
   [tojulia(head(tail(bind)), scope) for bind in binds]
 
-tojulia_named_let((name, bindings, body...), scope) =
-  let name = tojulia_var(name, scope),
+tojulia_named_let((loop_name, bindings, body...), scope) =
+  let name = new_place(loop_name, scope),
       (names, inits) = tojulia_bindings(bindings, scope),
-      scope = new_local_scope(names, new_local_scope([name], scope)),
+      scope = new_local_scope(map(head, bindings), names, new_local_scope([loop_name], [name], scope)),
       body = Expr(:block, tojulia_body(body, scope)...),
       # A variable with the same name makes the loop inaccessible.
       name = any(var -> binds(name, var), names) ? gensym(name) : name,
@@ -1537,9 +1871,9 @@ tojulia(::Val{:var"let*"}, (binds, body...), scope) =
         isempty(binds) ?
           ([], scope) :
           let bind = head(binds),
-              name = tojulia_var(head(bind), scope),
+              name = new_place(head(bind), scope),
               init = tojulia(head(tail(bind)), scope),
-              scope = new_local_scope([name], scope),
+              scope = new_local_scope([head(bind)], [name], scope),
               (julia_binds, scope) = tojulia_binds(tail(binds), scope)
             ([:($(name) = $(init)), julia_binds...], scope)
           end
@@ -1566,9 +1900,9 @@ tojulia(::Val{:or}, exprs, scope) =
 # Iteration
 
 tojulia(::Val{:for}, ((name, seq), body...), scope) =
-  let jname = tojulia_var(name, scope),
+  let jname = new_place(name, scope),
       jseq = tojulia(seq, scope),
-      body_scope = new_local_scope([jname], scope)
+      body_scope = new_local_scope([name], [jname], scope)
     Expr(:for, Expr(:(=), jname, jseq),
          located_block(tojulia_body((body_form(:for, body),), body_scope)))
   end
@@ -1581,11 +1915,11 @@ tojulia(::Val{:module}, (name, forms...), scope) =
       loc = current_loc[],
       toplevel_form(form) =
         let loc = something(sourced_loc(form), loc)
-          (loc, Expr(:macrocall, wrapper, loc, form))
+          (loc, Expr(:macrocall, wrapper, loc, unaliased(form, scope)))
         end
     Expr(:module,
          true, 
-         tojulia_var(name, scope),
+         defined_place!(name, scope),
          # JiL might not be a direct dependency of the active project.
          Expr(:block, loc, :(const JiL = $(@__MODULE__)), :(using .JiL),
               Iterators.flatmap(toplevel_form, forms)...))
@@ -1596,13 +1930,13 @@ tojulia(::Val{:using}, names, scope) =
   Expr(:using, [tojulia_module_path(name, scope) for name in names]...)
 
 tojulia_module_path(sym, scope) =
-  let token = String(sym),
+  let token = String(base_name(sym, scope)),
       parts = split(token, '.')
     Expr(:., [part == "" ? :(.) : Symbol(part) for part in parts]...)
   end
 
 tojulia(::Val{:export}, names, scope) =
-  Expr(:export, [tojulia_var(name, scope) for name in names]...)
+  Expr(:export, [written_place(name, scope) for name in names]...)
 
 #=
 To help the generation of Julia code, we're going to provide
@@ -1610,7 +1944,52 @@ a kind of "inline assembly".
 =#
 
 tojulia(::Val{:julia}, (str,), scope) =
-  Meta.parse(str)
+  with_julia_names(Meta.parse(str), name -> variable_name(name, scope))
+
+#=
+The variables might have another name in Julia (see new_name). However, the keywords, the fields of
+named tuples, and the quoted code are not variables.
+=#
+with_julia_names(ast, julia_name) = ast
+with_julia_names(ast::Symbol, julia_name) = julia_name(ast)
+with_julia_names(ast::Expr, julia_name) =
+  let keywords = keyword_names(ast),
+      julia_name = isempty(keywords) ? julia_name : name -> name in keywords ? name : julia_name(name),
+      convert(arg) = with_julia_names(arg, julia_name)
+    ast.head === :quote ? with_quoted_names(ast, convert) :
+    ast.head === :kw ? Expr(:kw, ast.args[1], convert(ast.args[2])) :
+    ast.head === :tuple ? Expr(:tuple, [with_field_name(arg, convert) for arg in ast.args]...) :
+    ast.head === :parameters ? Expr(:parameters, [with_keyword(arg, convert) for arg in ast.args]...) :
+    Expr(ast.head, map(convert, ast.args)...)
+  end
+
+with_field_name(arg, convert) = convert(arg)
+with_field_name(arg::Expr, convert) =
+  arg.head === :(=) ? Expr(:(=), arg.args[1], convert(arg.args[2])) : convert(arg)
+
+with_keyword(arg, convert) = convert(arg)
+with_keyword(arg::Symbol, convert) = # (; x) is (; x = x)
+  let new = convert(arg)
+    new === arg ? arg : Expr(:kw, arg, new)
+  end
+
+with_quoted_names(ast, convert) = ast
+with_quoted_names(ast::Expr, convert) =
+  Expr(ast.head, map(ast.head === :$ ? convert : arg -> with_quoted_names(arg, convert), ast.args)...)
+
+# The keyword parameters of a function.
+keyword_names(ast) =
+  ast.head in (:function, :->) || (ast.head === :(=) && !Meta.isexpr(ast.args[1], :tuple)) ?
+    signature_keywords(ast.args[1]) :
+    Symbol[]
+signature_keywords(sig) = Symbol[]
+signature_keywords(sig::Expr) =
+  sig.head in (:where, :(::)) ? signature_keywords(sig.args[1]) :
+  sig.head in (:call, :tuple) ?
+    Symbol[parameter_name(p) for arg in sig.args if Meta.isexpr(arg, :parameters) for p in arg.args] :
+    Symbol[]
+parameter_name(p) = p
+parameter_name(p::Expr) = parameter_name(p.args[1])
 
 #=
 Scheme's try-catch:
@@ -1625,6 +2004,8 @@ tojulia(::Val{:try}, args, scope) =
          Expr(:block, # Yes, the block is needed.
               tojulia(list(:let, list(list(var, exception)), catch_expr), scope)))
   end
+
+include("SyntaxRules.jl")
 
 # The names of the special forms, from the methods defined above.
 const special_forms =

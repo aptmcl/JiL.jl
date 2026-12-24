@@ -8,6 +8,7 @@ const test_files =
   ["reader",        # JiLParser.jl
    "parser_hook",   # LangParser.jl
    "compiler",      # ToJulia.jl and Sourced.jl
+   "syntax_rules",  # SyntaxRules.jl
    "loops",
    "modules",
    "lists",         # List.jl

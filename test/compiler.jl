@@ -13,6 +13,7 @@ include("helpers.jl")
           :begin => "(begin 1 2)" => 2,
           :def => "(let () (def (f x) (+ x 1)) (def y 2) (f y))" => 3,
           Symbol("def-values") => "(let () (def-values (x y) (tuple 1 2)) (list y x))" => list(2, 1),
+          Symbol("define-syntax") => "(define-syntax sf-ten (syntax-rules () ((_ x) (* 10 x)))) (sf-ten 3)" => 30,
           :defconst => "(defconst sf-constant 1) (list sf-constant (isconst (@__MODULE__) 'sf-constant))" => list(1, true),
           :export => "(module SfExports (export sf-exported) (def sf-exported 1)) (using .SfExports) sf-exported" => 1,
           :for => "(let ((s 0)) (for (x '(1 2 3)) (def y (* x x)) (set! s (+ s y))) s)" => 14,
@@ -24,6 +25,8 @@ include("helpers.jl")
           :λ => "((λ (x) (* x 2)) 4)" => 8,
           :let => "(let ((x 1) (y 2)) (let ((x y) (y x)) (list x y)))" => list(2, 1),
           Symbol("let*") => "(let* ((x 1) (y (+ x 1))) (list x y))" => list(1, 2),
+          Symbol("let-syntax") => "(let-syntax ((m (syntax-rules () ((_ x) (list x x))))) (m 1))" => list(1, 1),
+          Symbol("letrec-syntax") => "(letrec-syntax ((m (syntax-rules () ((_) 0) ((_ x y ...) (+ x (m y ...)))))) (m 1 2 3))" => 6,
           Symbol("let-values") => "(let-values (((q r) (floor/ 7 2))) (list q r))" => list(3, 1),
           Symbol("let*-values") => "(let*-values (((a b) (values 1 2)) ((c) (tuple (+ a b)))) c)" => 3,
           :macro => "(macro sf-twice (form) `(begin ,form ,form)) (sf-twice (sf-next)) sf-count" => 2,
@@ -41,6 +44,7 @@ include("helpers.jl")
           :struct => "(struct (SfPoint Number) x (:: y Float64)) (list (. (SfPoint 1 2) y) (isa (SfPoint 1 2) Number))" => list(2.0, true),
           Symbol("symbol-macro") => "(def sf-ticks 0) (symbol-macro sf-now (set! sf-ticks (+ sf-ticks 1))) (list sf-now sf-now)" => list(1, 2),
           Symbol("symbol-macrolet") => "(symbol-macrolet ((x 'foo)) (list x (let ((x 'bar)) x)))" => list(:foo, :bar),
+          Symbol("syntax-error") => "(let-syntax ((m (syntax-rules () ((_ x) x) ((_ x y) (syntax-error \"wrong\" y))))) (m 1))" => 1,
           :try => "(try (error \"a\") e (. e msg))" => "a",
           :tuple => "(tuple 1 'a)" => (1, :a),
           :type => "(type SfShape) (type (SfRound SfShape)) (nameof (supertype SfRound))" => :SfShape,
@@ -468,6 +472,8 @@ include("helpers.jl")
     @test eval_jil("(let ((= (lambda (a b) 'mine))) (= 1 1))") == :mine
     @test eval_jil("((lambda (values tuple) (list (values 1) (tuple 2 3))) list +)") == list(list(1), 5)
     @test eval_jil("(macrolet ((values (x) `(list ,x ,x))) (values 1))") == list(1, 1)
+    # A symbol macro is used just like a variable
+    @test eval_jil("(symbol-macrolet ((begin 1) (end 9)) (list begin end))") == list(1, 9)
     # Anywhere inside the scope
     @test eval_jil("(macrolet ((tuple (x) `(list 'mac ,x))) (let ((x 1)) (define (f y) (tuple y)) (list (tuple x) (f 2))))") ==
           list(list(:mac, 1), list(:mac, 2))

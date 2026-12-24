@@ -459,6 +459,100 @@ julia> (symbol-macrolet ((x 'foo))
 (foo bar)
 ```
 
+### Hygienic macros
+
+The macros defined by `define-syntax` and `syntax-rules`, as in R7RS, are hygienic. Each rule has a pattern and
+a template, and the macro call is replaced by the template of the first pattern that matches it:
+
+```scheme
+julia> (define-syntax swap!
+         (syntax-rules ()
+           ((_ a b) (let ((temp a)) (set! a b) (set! b temp)))))
+
+julia> (let ((temp 1) (other 2))
+         (swap! temp other)
+         (list temp other))
+(2 1)
+```
+
+The variable `temp` of the macro is not the one of the user, so there is no need for `gensym`. Moreover, all other
+names in the template have the meaning that they have where the macro is defined, even when the macro is used in
+another module or where there are local variables with the same names:
+
+```scheme
+julia> (define rate 2)
+2
+
+julia> (define-syntax converted
+         (syntax-rules ()
+           ((_ x) (* rate x))))
+
+julia> (let ((rate 10) (* +))
+         (converted rate))
+20
+```
+
+In a pattern, `_` matches any form and `...` means that the form before it might occur any number of times. In the
+template, `...` repeats the form before it:
+
+```scheme
+julia> (define-syntax my-let*
+         (syntax-rules ()
+           ((_ () body ...) (let () body ...))
+           ((_ ((name init) more ...) body ...)
+            (let ((name init))
+              (my-let* (more ...) body ...)))))
+
+julia> (my-let* ((a 1) (b (+ a 1)) (c (* b 2)))
+         (list a b c))
+(1 2 4)
+```
+
+The names in the list after `syntax-rules` are literals, which only match the same name:
+
+```scheme
+julia> (define-syntax for-each-in
+         (syntax-rules (in)
+           ((_ x in seq body ...) (for (x seq) body ...))))
+
+julia> (let ((sum 0))
+         (for-each-in x in '(1 2 3)
+           (set! sum (+ sum x)))
+         sum)
+6
+```
+
+These are the other features:
+
+- Patterns can also have dots, as in `(_ first . rest)`, vectors, as in `(_ #(x ...))`, and forms after the
+  ellipsis, as in `(_ x ... last)`. The ellipses can be nested.
+- `(... ...)` is an ellipsis in the expansion, for macros that define macros. Another name can be used
+  as the ellipsis, as in `(syntax-rules ::: () ((_ x :::) (list x :::)))`.
+- `(let-syntax ((name (syntax-rules ...)) ...) body ...)` defines local macros. With `letrec-syntax`, they can use
+  each other. A `define-syntax` in a body also defines a local macro.
+- `(syntax-error "message" form ...)`, as a template, reports a wrong use of the macro.
+
+There are some exceptions to hygiene:
+
+- When a macro is used at toplevel, the global definitions in its template have the names that are written there.
+- The names of fields and of keyword parameters are always the ones that are written. It is an error to use a local
+  macro where a keyword parameter hides a variable that it needs.
+- The special forms, e.g., `if`, always have their usual meaning when they are used as operators. The names `else`, `=>`,
+  `_`, `kw`, `parameters`, `quasiquote`, `unquote`, `unquote-splicing`, `syntax-rules`, `call_next_method` and the ones
+  that start with a colon, e.g., `:initform`, are recognized as they are written, so a template should not use them as
+  variables.
+- In a template, the macros defined by `macro`, `defmacro` or `macrolet` get other names in place of the ones that the
+  template inserts, so they can put them in the code but not compare them with other names. Conversely, when these
+  macros are defined in a template, their code cannot refer to the variables of that template.
+- The names that these macros insert, including the macros of JiL, e.g., `case`, `delay` and `guard`, have the meaning
+  that they have where the template is used. Thus, a local variable `eqv?` changes a `case` that is in a template.
+- The names inside `(julia "...")` have the meaning that they have where the template is used, so they never refer to
+  the variables of the template nor to the ones of the module of the macro.
+- A local variable that hides another one that is needed by a visible local macro has another name in Julia, which is
+  seen by the macros of Julia, e.g., `@show`.
+
+### Names of special forms
+
 The special forms, e.g., `if`, `for` or `type`, are always recognized, so it is an error to define
 a function, macro or struct with one of these names. Variables can have these names. There are
 two exceptions:
@@ -471,7 +565,7 @@ two exceptions:
 ## Documentation
 
 A string before the body documents a function, a variable, a macro, or a type, in the forms `def`, `defconst`,
-`define`, `macro`, `defmacro`, `symbol-macro`, `struct`, `mutable-struct` and `type`. As in Julia, the
+`define`, `macro`, `defmacro`, `define-syntax`, `symbol-macro`, `struct`, `mutable-struct` and `type`. As in Julia, the
 documentation is shown by the help mode of the REPL and by `@doc`:
 
 ```scheme
@@ -609,7 +703,7 @@ A backslash at the end of a line of a string joins it to the next one.
 
 ## Other forms from Scheme
 
-JiL also includes these forms of R7RS: `case`, `cond` with `=>`, `define-values`, `delay`, `delay-force`, `do`,
+JiL also includes these forms of R7RS: `case`, `cond` with `=>`, `define-syntax`, `define-values`, `delay`, `delay-force`, `do`,
 `guard`, `let-values`, `let*-values`, `letrec`, `letrec*`, `parameterize`, `unless` and `when`:
 
 ```scheme
