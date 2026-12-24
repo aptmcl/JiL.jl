@@ -11,9 +11,9 @@ var"apply-twice"(f::var"#risky/lambda:7#...", x::Int64) is shown as
 
 install_jil_backtraces hooks this into the REPL by replacing the small
 Base.scrub_repl_backtrace method that every REPL error display goes
-through (the technique OhMyREPL and AbbreviatedStackTraces use; the
-replacement replicates the original method's behavior, so it is
-sensitive to changes in Base). It is installed automatically when JiL
+through (the technique OhMyREPL and AbbreviatedStackTraces use). The
+replacement calls the previous method, whatever it is, in the world where
+it was not yet replaced. It is installed automatically when JiL
 is loaded in an interactive session; restore_julia_backtraces undoes
 it. Non-interactive error printing and the programmatic stacktrace API
 are never affected.
@@ -116,30 +116,28 @@ jil_scrub(bt::Vector{StackFrame}) =
 
 const backtraces_installed = Ref(false)
 
-scrub_expr(extra_scrub) =
-  # The body must mirror Base.scrub_repl_backtrace (base/client.jl).
-  :(function scrub_repl_backtrace(bt)
-      if bt !== nothing && !(bt isa Vector{Any}) # ignore our sentinel value types
-        bt = bt isa Vector{StackFrame} ? copy(bt) : stacktrace(bt)
-        # remove REPL-related frames from interactive printing
-        eval_ind = findlast(frame -> !frame.from_c && startswith(String(frame.func), "__repl_entry"), bt)
-        eval_ind === nothing || deleteat!(bt, eval_ind:length(bt))
-        bt = $extra_scrub(bt)
-      end
-      return bt
-    end)
+# The world where Base.scrub_repl_backtrace still has the method that was replaced.
+const previous_scrub_world = Ref{UInt}(0)
+
+scrub_expr(extra_scrub, world) =
+  :(scrub_repl_backtrace(bt) =
+      $extra_scrub($(Base.invoke_in_world)($world, scrub_repl_backtrace, bt)))
+
+# The previous method returns some values that are not backtraces, e.g., nothing.
+jil_scrub(bt) = bt
 
 install_jil_backtraces() = begin
   backtraces_installed[] && return nothing
   backtraces_installed[] = true
-  Core.eval(Base, scrub_expr(jil_scrub))
+  previous_scrub_world[] = Base.get_world_counter()
+  Core.eval(Base, scrub_expr(jil_scrub, previous_scrub_world[]))
   nothing
 end
 
 restore_julia_backtraces() = begin
   backtraces_installed[] || return nothing
   backtraces_installed[] = false
-  Core.eval(Base, scrub_expr(identity))
+  Core.eval(Base, scrub_expr(identity, previous_scrub_world[]))
   nothing
 end
 

@@ -1,7 +1,7 @@
 module JiL
 using Unicode
 
-export debug_lisp_to_julia, install_jil_parser, restore_julia_parser, tojulia, @jil_str, @jilm_str, @jilEval_str, @julia_str
+export debug_lisp_to_julia, install_jil_parser, restore_julia_parser, tojulia, @jil_str, @jilm_str, @jilEval_str, @jilLocal_str, @julia_str
 include("Runtime.jl")
 include("List.jl")
 include("Sourced.jl")
@@ -33,8 +33,8 @@ form_exception(form) =
   end
 
 # The forms of the text of a string macro, whose syntax errors are reported immediately.
-parse_jil_string(str) =
-  let (ast, _) = jil_parse(str, "nofile", 0, 0, :all)
+parse_jil_string(str, loc=LineNumberNode(1, :nofile)) =
+  let (ast, _) = jil_parse(str, String(something(loc.file, :nofile)), loc.line, 0, :all)
     ends_in_error(ast) ? throw(form_exception(ast.args[end])) : ast
   end
 
@@ -47,8 +47,52 @@ macro jil_str(str)
   end
 end
 
+"""
+    jilEval"forms"
+
+Evaluate the JiL forms at the top level of the module, just like the ones in a file, and
+return the value of the last one.
+
+The definitions are global, even inside a `let`, whose variables the forms cannot use. It
+is a syntax error inside a function. See [`@jilLocal_str`](@ref) for these cases.
+
+# Example
+```julia
+jilEval"(def (twice x) (* 2 x)) (twice 4)" # 8
+```
+"""
 macro jilEval_str(str)
   esc(parse_jil_string(str))
+end
+
+"""
+    jilLocal"forms"
+
+Evaluate the JiL forms where they are, e.g., inside a Julia function, and return the value
+of the last one.
+
+The forms can use and assign the local variables of the Julia code that surrounds them. The
+definitions are only visible to the other forms in the same string. Just like in Julia, use
+`(global x)` before assigning a global variable `x`.
+
+JiL does not know which are the local variables of Julia. Thus, the ones with the name of a
+JiL macro or special form, e.g., `when`, can be used, but not called.
+
+Julia ignores a line break after an opening `\"""`. To have the correct lines in the errors,
+start the first form immediately after the quotes.
+
+# Example
+```julia
+scale(v, n) = jilLocal"(map (lambda (x) (* n x)) v)"
+scale([1, 2], 3) # [3, 6]
+```
+"""
+macro jilLocal_str(str)
+  let ast = parse_jil_string(str, __source__),
+      # The parser wraps each form in a call to a macro that can only be used at toplevel.
+      forms = [call.args[end] for call in ast.args if !(call isa LineNumberNode)]
+    esc(with_loc(() -> tojulia_local(forms, __module__), __source__))
+  end
 end
 
 macro jilm_str(str)

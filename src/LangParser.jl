@@ -67,30 +67,69 @@ get_parser_for(str) =
   if str == "jil"
     jil_parse
   elseif str == "julia"
-    julia_parser
+    native_parser
   else
     nothing
   end
+
+# The parser that Julia was using when JiL was compiled.
+const original_parser = getglobal(Core, :_parse)
+
+#=
+Since version 1.14, Julia gives one more argument to the parser, the edition of the syntax,
+and the result is a Syntax. In the previous versions, there are no more arguments and the
+result is an Expr. The JiL parser only deals with Expr, so the conversions are done when
+calling the parser of Julia (see julia_parser) and when returning to Julia (see lang_parse).
+=#
+const syntax_edition =
+  ScopedValue{Tuple}(isdefined(Base, :OLDEST_EDITION) ? (Base.OLDEST_EDITION,) : ())
+
+native_parser(text, filename, lineno, offset, options) =
+  original_parser(text, filename, lineno, offset, options, syntax_edition[]...)
+
+julia_parser(text, filename, lineno, offset, options) =
+  let (ast, stop) = native_parser(text, filename, lineno, offset, options)
+    (as_expr(ast), stop)
+  end
+
+as_expr(ast) = ast
+as_syntax(ast, loc) = ast
+if isdefined(Base, :Syntax)
+  as_expr(ast::Base.Syntax) = Base.syntax_to_expr(ast)
+  as_syntax(ast::Expr, loc) =
+    Base.expr_to_syntax(ast, loc, Base.SyntaxContext(nothing, nothing, only(syntax_edition[]), false))
+end
 
 #=
 // Parse `text` starting at 0-based `offset` and attributing the content to
 // `filename`. Return an svec of (parsed_expr, final_offset)
 =#
-lang_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offset, options) =
+lang_parse(text::String, filename::String, lineno, offset, options) =
   # Only entire inputs (files and the REPL) might contain JiL. The remaining
   # options, :statement and :atom, come from Meta.parse, which means Julia.
   # However, the REPL uses :statement to split the text that is pasted, so the code
   # that is inside #| and |# cannot be mistaken for a statement.
   options === :all ? lang_parse_all(text, filename, lineno, offset, options) :
   options === :statement ? parse_statement(text, filename, lineno, offset) :
-  julia_parser(text, filename, lineno, offset, options)
+  native_parser(text, filename, lineno, offset, options)
 
-# The text that comes from C is a SimpleVector.
+# Julia knows more about its own code than what is in an Expr, e.g., the columns.
+lang_parse(text::String, filename::String, lineno, offset, options, edition) =
+  ScopedValues.with(syntax_edition => (edition,)) do
+    let (ast, stop) = options === :all && is_julia(text, filename, lineno, offset) ?
+                        native_parser(text, filename, lineno, offset, options) :
+                        lang_parse(text, filename, lineno, offset, options)
+      (as_syntax(ast, LineNumberNode(max(lineno, 1), Symbol(filename))), stop)
+    end
+  end
+
+# In C (e.g., in jl_eval_string), the text is a pointer and a length, and so is the result.
+lang_parse(text::Core.SimpleVector, filename::String, args...) =
+  Core.svec(lang_parse(unsafe_string(text...), filename, args...)...)
+
 parse_statement(text, filename, lineno, offset) =
-  julia_parser(text, filename, lineno, offset, :statement)
-parse_statement(text::String, filename, lineno, offset) =
   let start = skip_block_comments(text, offset + 1)
-    julia_parser(text, filename, lineno + newlines(text, offset + 1, start), start - 1, :statement)
+    native_parser(text, filename, lineno + newlines(text, offset + 1, start), start - 1, :statement)
   end
 
 # The index after the last JiL block comment that precedes the statement that starts
@@ -113,19 +152,36 @@ skip_block_comments(text, index) =
     end
   end
 
+# The line that identifies the language of a file, if there is one.
+lang_line(text, offset) =
+  offset == 0 ? match(r"^\ufeff?#lang:([^\n]*)\n", text) : nothing
+
+# Just like Julia, ignore the byte order mark that some editors write.
+skip_byte_order_mark(text, offset) =
+  offset == 0 && startswith(text, '\ufeff') ? ncodeunits('\ufeff') : offset
+
 lang_parse_all(text, filename, lineno, offset, options) =
-  let matched = offset == 0 ? match(r"^#lang:(.+?)\r?\n(.+)$"s, text) : nothing
-    isnothing(matched) ?
-      julia_jil_parse(text, filename, lineno, offset, options) :
-      let (lang, text) = matched,
+  let line = lang_line(text, offset)
+    isnothing(line) ?
+      julia_jil_parse(text, filename, lineno, skip_byte_order_mark(text, offset), options) :
+      let lang = strip(only(line)),
           parser = get_parser_for(lang)
         isnothing(parser) ?
           (error_form(ReadError(:error, "there is no parser for the language `$lang`",
                                 LineNumberNode(max(lineno, 1), Symbol(filename)))),
            ncodeunits(text)) :
-          # The #lang: line was stripped, so the text starts one line down.
-          parser(text, filename, max(lineno, 1) + 1, offset, options)
+          parser(text, filename, max(lineno, 1) + 1, ncodeunits(line.match), options)
       end
+  end
+
+# Is there only Julia code after the 0-based offset?
+is_julia(text, filename, lineno, offset) =
+  let start = skip_whitespace(text, skip_byte_order_mark(text, offset) + 1)
+    isnothing(lang_line(text, offset)) &&
+    (start > ncodeunits(text) ||
+     !looks_like_lisp(SubString(text, start)) &&
+     isnothing(comment_end(text, start)) &&
+     julia_chunk_end(text, filename, max(lineno, 1), start - 1) == lastindex(text))
   end
 
 addform!(forms, form) =
@@ -141,7 +197,7 @@ maybe_wrap_toplevel(forms) =
     forms[1] :
     Expr(:toplevel, forms...)
 
-jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offset, options) =
+jil_parse(text::String, filename::String, lineno, offset, options) =
   let forms = [],
       start = offset + 1, # lineno is the number of the line that contains it
       offset = skip_whitespace(text, start),
@@ -310,7 +366,7 @@ julia_chunk_end(text, filename, line, offset, from=offset + 1, no_jump=0) =
 julia_chunk(text, filename, line, offset, options) =
   julia_parser(SubString(text, 1, julia_chunk_end(text, filename, line, offset)), filename, line, offset, options)
 
-julia_jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno, offset, options) =
+julia_jil_parse(text::String, filename::String, lineno, offset, options) =
   let forms = [],
       start = offset + 1, # lineno is the number of the line that contains it
       offset = skip_whitespace(text, start) - 1,
@@ -345,15 +401,14 @@ julia_jil_parse(text::Union{Core.SimpleVector,String}, filename::String, lineno,
 
 lang_parse(text::AbstractString, filename::AbstractString, lineno, offset, options) =
   lang_parse(String(text), String(filename), lineno, offset, options)
+lang_parse(text::AbstractString, filename::AbstractString, lineno, offset, options, edition) =
+  lang_parse(String(text), String(filename), lineno, offset, options, edition)
 
 jil_parse(text::AbstractString, filename::AbstractString, lineno, offset, options) =
   jil_parse(String(text), String(filename), lineno, offset, options)
 
 julia_jil_parse(text::AbstractString, filename::AbstractString, lineno, offset, options) =
   julia_jil_parse(String(text), String(filename), lineno, offset, options)
-
-# To save/restore the Julia parser
-const julia_parser = getglobal(Core, :_parse)
 
 install_jil_parser() = begin
     # Julia calls the parser in the world where Julia started (e.g., to load a
@@ -363,7 +418,7 @@ install_jil_parser() = begin
 end
 
 restore_julia_parser() = begin
-    Core._setparser!(julia_parser)
+    Core._setparser!(original_parser)
     :julia
 end
 #restore_julia_parser()

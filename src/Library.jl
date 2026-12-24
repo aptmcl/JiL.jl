@@ -23,6 +23,9 @@ round(x::Real) = to_integer(Base.round, x)
 truncate(x::Real) = to_integer(trunc, x)
 ceiling(x) = to_integer(ceil, x)
 
+# In Scheme, the tolerance is not a keyword argument.
+rationalize(x::Number, y::Real) = Base.rationalize(x; tol=y)
+
 to_integer(f, x) = f(Int, x)
 to_integer(f, x::Integer) = x
 to_integer(f, x::Rational{T}) where {T} = f(T, x)

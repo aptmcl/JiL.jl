@@ -193,12 +193,10 @@
 (def (truncate-quotient n1 n2) (div n1 n2))
 (def (truncate-remainder n1 n2) (rem n1 n2))
 
-;;exact, floor, ceiling, truncate, and round are defined in Library.jl
+;;exact, floor, ceiling, truncate, round, and rationalize are defined in Library.jl
 
 (def (expt b e) (^ b e))
 (def (square n) (* n n))
-
-(module-def Base (rationalize x y) (julia "Base.rationalize(x, tol=y)"))
 
 (def (= (... args)) (chained == (... args)))
 

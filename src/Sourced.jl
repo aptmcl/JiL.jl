@@ -61,8 +61,12 @@ Base.iterate(s::Sourced, state::Nil) = nothing
 Base.iterate(s::Sourced, state::Cons) = iterate(unsourced(s), state)
 Base.length(s::Sourced) = length(unsourced(s))
 Base.getindex(s::Sourced, i) = getindex(unsourced(s), i)
+Base.first(s::Sourced) = first(unsourced(s))
+Base.last(s::Sourced) = last(unsourced(s))
+Base.reverse(s::Sourced) = reverse(unsourced(s))
 Base.show(io::IO, s::Sourced) = show(io, unsourced(s))
 
 ==(x::Sourced, y::Sourced) = unsourced(x) == unsourced(y)
-==(x::Sourced, y) = unsourced(x) == y
-==(x, y::Sourced) = x == unsourced(y)
+# Accepting any type would invalidate the code that Julia already compiled for ==.
+==(x::Sourced, y::List) = unsourced(x) == y
+==(x::List, y::Sourced) = x == unsourced(y)

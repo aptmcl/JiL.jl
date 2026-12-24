@@ -9,10 +9,10 @@ they are not exported, so Julia code sees the ones in Base. In JiL code, the
 compiler wraps these names with jil_version, which replaces the ones in Base by the
 ones in JiL and preserves all others, e.g., those defined by the user.
 =#
-const names_shared_with_base = (:floor, :round, :truncate, :display, :write, :values)
+const names_shared_with_base = (:floor, :round, :truncate, :display, :write, :values, :rationalize)
 
-# JiL only gives a different meaning to calls with one argument, e.g., (write "a"),
-# and these methods are defined in the Boot files. The others are just Julia's.
+# JiL only gives a different meaning to some calls, e.g., (write "a"), whose methods are
+# defined in Library.jl. The others are just Julia's.
 for name in setdiff(names_shared_with_base, (:values,))
   @eval $name(args...; kwargs...) = Base.$name(args...; kwargs...)
 end

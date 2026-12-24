@@ -667,23 +667,29 @@ end
           catch e
             stacktrace(catch_backtrace())
           end,
-        frame(frames, name) = first(f for f in frames if f.func === name)
+        frame(frames, name) = first(f for f in frames if f.func === name),
+        # Since Julia 1.14, the code that comes from a macro has its own frames.
+        line(frames, name) =
+          let i = findfirst(f -> f.func === name, frames),
+              from = findprev(f -> f.func !== Symbol("macro expansion"), frames, i - 1)
+            frames[something(from, 0) + 1].line
+          end
       @test basename(functionloc(inner)[1]) == "loctest.jil"
       @test functionloc(inner)[2] == 3
       @test functionloc(middle)[2] == 8
       @test functionloc(user)[2] == 15
       let frames = frames_of(middle, 3)
         @test basename(String(frame(frames, :loctest_inner).file)) == "loctest.jil"
-        @test frame(frames, :loctest_inner).line == 5
-        @test frame(frames, :loctest_middle).line == 9
+        @test line(frames, :loctest_inner) == 5
+        @test line(frames, :loctest_middle) == 9
       end
       let frames = frames_of(user, 1)
-        @test frame(frames, :loctest_user).line == 17
+        @test line(frames, :loctest_user) == 17
       end
       # Anonymous functions are named after their context and source line.
       let lam = getglobal(Main, :loctest_lam),
           frames = frames_of(lam, 1)
-        @test frame(frames, Symbol("loctest_lam/lambda:20")).line == 21
+        @test line(frames, Symbol("loctest_lam/lambda:20")) == 21
       end
       # Scrubbed JiL frames render their signatures as s-expressions.
       let frames = JiL.jil_scrub(frames_of(middle, 3))
@@ -784,6 +790,26 @@ end
     # An all-internal trace is shown unfiltered rather than empty.
     @test JiL.jil_scrub([jilframe]) == [jilframe]
   end
+  @testset "Installation" begin
+    let scrub(bt) = Base.invokelatest(Base.scrub_repl_backtrace, bt),
+        bt = try error("a") catch; catch_backtrace() end,
+        before = scrub(bt),
+        jilframe = Base.StackTraces.StackFrame(:head, Symbol(joinpath(JiL.jil_src_dir, "List.jl")), 69)
+      try
+        for _ in 1:2
+          install_jil_backtraces()
+          @test scrub(bt) == JiL.jil_scrub(before)
+          @test scrub([jilframe, before...]) == JiL.jil_scrub(before)
+          @test isnothing(scrub(nothing))
+          restore_julia_backtraces()
+          @test scrub(bt) == before
+          @test first(scrub([jilframe, before...])) == jilframe
+        end
+      finally
+        restore_julia_backtraces()
+      end
+    end
+  end
 end
 
 # Evaluates JiL text just like a file that starts with #lang:jil
@@ -843,6 +869,49 @@ error_of(f) = try f(); nothing catch e; e isa LoadError ? e.error : e end
     @test Meta.parse("(1+2)*3") == :((1+2)*3)
     @test_throws Base.Meta.ParseError Meta.parse("(f x) y")
     @test eval_jil("(julia \"(1, 2)\")") == (1, 2)
+  end
+  @testset "The line of the language" begin
+    mktempdir() do dir
+      let load(text) = (write(joinpath(dir, "lang.jil"), text); include(joinpath(dir, "lang.jil"))),
+          body = "; it's a comment\n(def (lang_f x)\n  (+ x 1))\n(lang_f 1)"
+        for eol in ["\n", "\r\n"], mark in ["", "\ufeff"], before in ["", " "], after in ["", " ", "\t "]
+          @test load("$mark#lang:$(before)jil$after$eol" * replace(body, "\n" => eol)) == 2
+          @test load("$mark#lang:julia$after$(eol)x = (1,$eol(2))[2]") == 2
+        end
+        @test load("\ufeff(+ 1 2)") == 3
+        @test load("\ufeffx = 4\n$body") == 2
+        @test isnothing(load("#lang:jil\n"))
+        for name in ["lisp", "jil5", "", "jil jil"]
+          @test occursin("lang.jil:1: there is no parser for the language `$name`",
+                         sprint(showerror, error_of(() -> load("#lang:$name \n(f)"))))
+        end
+        @test occursin(r"lang.jil:3\b", sprint(showerror, error_of(() -> load("#lang:julia\nx = 1\ny = )"))))
+        @test occursin("in line 3", sprint(showerror, error_of(() -> load("\ufeff#lang:jil \n(+ 1 1)\n(g"))))
+      end
+    end
+  end
+  @testset "Text that comes from C" begin
+    let eval_c(text) =
+          let result = ccall(:jl_eval_string, Ptr{Cvoid}, (Cstring,), text)
+            result == C_NULL ? "failed" : unsafe_pointer_to_objref(result)
+          end
+      @test eval_c("1+1") == 2
+      @test eval_c("α = \"ã\"\n(string α \"é\")") == "ãé"
+      @test eval_c("#lang:jil \n(+ 1 2)") == 3
+    end
+  end
+  @test_throws MethodError JiL.lang_parse("a", "f", 1)
+  @test_throws MethodError JiL.lang_parse("a", "f", 1, 0, :all, (1, 13), nothing)
+  # Julia has other information about its code, such as the columns.
+  isdefined(Base, :Syntax) && @testset "Julia code with the syntax of Julia" begin
+    let parsed(text) = Meta.parseall(text; mod=Main, type=Base.Syntax),
+        has_columns(text) = !(parsed(text)[1].source isa LineNumberNode)
+      @test all(has_columns, ["x = 1", "\n\nf(x,\n(y)) = 1\ny = 2", "\ufeffx = 1", "#| a\nx = 1"])
+      @test has_columns("#lang:julia\nx = 1") && has_columns("\ufeff#lang:julia \r\nx = 1")
+      @test !has_columns("x = 1\n(f x)")
+      @test Meta.parse("(f x)", raise=false).head === :error
+      @test Meta.parse("f(x) + 1") == :(f(x) + 1)
+    end
   end
   @testset "Loading a package from source" begin
     mktempdir() do dir
@@ -998,7 +1067,9 @@ end
       end
     end
     @test Meta.parse("#| echo: false\nx = 2") == :(x = 2)
-    @test ccall(:jl_parse_string, Any, (Ptr{UInt8}, Csize_t, Csize_t, Cint), "x = 2", 5, 0, 1)[1] == :(x = 2)
+    if VERSION < v"1.14-" # The next ones do not have this function.
+      @test ccall(:jl_parse_string, Any, (Ptr{UInt8}, Csize_t, Csize_t, Cint), "x = 2", 5, 0, 1)[1] == :(x = 2)
+    end
   end
 
   @testset "Comments inside forms" begin
@@ -1142,6 +1213,94 @@ end
               (macro sum-of-2 (args) `(+ ,@args))")
     @test eval_jil("(sum-of (1 2 3))") == 6
     @test eval_jil("(sum-of-2 (1 2 3))") == 6
+  end
+  @testset "Forms with locations are lists" begin
+    let loc = LineNumberNode(1),
+        functions = [head, tail, first, last, reverse, length, isempty, firstindex, lastindex, eltype, collect,
+                     hash, string, car, cdr, l -> l[end], l -> map(string, l), l -> filter(!=(1), l), l -> foldl(-, l),
+                     l -> convert(Vector{eltype(l)}, l), l -> append(l, l), l -> cons(0, l), l -> l == list(1), l -> isequal(l, list(1))]
+      for l in [list(1), list(1, 2, 3), list(:a, "b", list(1)), list(list(1), list(2)), list(3, 1.5, 1)],
+          f in (all(e -> e isa Number, l) ? functions : functions[1:15])
+        @test isequal(f(JiL.sourced(l, loc)), f(l))
+      end
+      for l in [list(1), list(1, 2)]
+        let s = JiL.sourced(l, loc)
+          @test s == s && s == l && l == s
+          @test s != nil && nil != s && s != list(2) && list(2) != s
+          @test s != 1 && 1 != s && s != cons(1, 2) && cons(1, 2) != s
+          @test ismissing(s == missing) && ismissing(missing == s) && s != WeakRef(1)
+        end
+      end
+      @test eval_jil("(macro src-last (l) (last l)) (macro src-rev (l) (cons 'list (reverse l)))
+                      (list (src-last (1 2 3)) (src-rev (1 2 3)))") == list(3, list(3, 2, 1))
+    end
+    # These would discard code that Julia already compiled.
+    @test which(==, (JiL.Sourced, Any)).module !== JiL
+    @test which(==, (Any, JiL.Sourced)).module !== JiL
+    @test isempty(detect_ambiguities(JiL))
+  end
+  @testset "Forms inside Julia code" begin
+    let eval_julia(text) = include_string(Main, text, "local.jl")
+      @testset "$text" for (text, value) in [
+          "f(n) = jilLocal\"(+ n 1)\"\nf(4)" => 5,
+          "n = 1000\nlet n = 5; jilLocal\"(+ n 1)\" end" => 6,
+          "f(v, n) = jilLocal\"(map (lambda (x) (* n x)) v)\"\nf([1, 2], 3)" => [3, 6],
+          "f(; k=2) = [jilLocal\"(* k i)\" for i in 1:3]\nf()" => [2, 4, 6],
+          "f(n) = (jilLocal\"(set! n (+ n 1))\"; n)\nf(4)" => 5,
+          "f(a, b) = (jilLocal\"(set! (a b) (values b a))\"; (a, b))\nf(1, 2)" => (2, 1),
+          "f(n) = (jilLocal\"(def n 7) (set! n 8)\"; n)\nf(4)" => 4,
+          "f(n) = (jilLocal\"(def loc_m n)\"; @isdefined loc_m)\nf(4)" => false,
+          "loc_g = 1\nf() = jilLocal\"(global loc_g) (set! loc_g 5)\"\nf()\nloc_g" => 5,
+          "loc_g = 1\nf() = jilLocal\"(set! loc_g 5)\"\nf()\nloc_g" => 1,
+          "f(x) = jilLocal\"(global (def loc_h x))\"\nf(4)\nloc_h" => 4,
+          "f(x) = jilLocal\"(macro dbl (y) `(* 2 ,y)) (dbl (dbl x))\"\nf(3)" => 12,
+          "f(x) = jilLocal\"(define (sq x) (* x x)) (cond ((< x 2) 0) (else (+ (sq x) 1)))\"\nf(3)" => 10,
+          "f(n) = jilLocal\"(let loop ((i 0) (s 0)) (if (< i n) (loop (+ i 1) (+ s i)) s))\"\nf(5)" => 10,
+          "f(round, x) = jilLocal\"(round x)\"\nf(string, 1.6)" => "1.6",
+          "f(x) = jilLocal\"(round x)\"\nf(1.6)" => 2,
+          "f() = jilLocal\"\"\nf()" => nothing,
+          "jilLocal\"(def loc_t 1) (+ loc_t 1)\"" => 2,
+          "jilEval\"(def loc_e 1) (+ loc_e 1)\"\nlet loc_e = 5; jilEval\"loc_e\" end" => 1]
+        # Each one has its own module
+        @test include_string(Core.eval(Main, :(module $(gensym(:LocalForms)); using JiL; end)), text, "local.jl") == value
+      end
+      @test_throws "is not closed" eval_julia("f(x) = jilLocal\"(+ x\"")
+      @test_throws "top level" eval_julia("f(x) = jilLocal\"(module m)\"")
+      @test_throws "if requires 3 arguments" eval_julia("loc_x() = jilLocal\"(global (macro loc_mm (x) x)) (if)\"")
+      # A form that fails defines nothing
+      let scope = JiL.find_or_create_JiL_scope(Main)
+        @test !haskey(scope.defs, :loc_mm) && isempty(scope.lifted_forms) && !isdefined(Main, :loc_mm)
+      end
+      # Without a file
+      @test Core.eval(Main, Expr(:macrocall, Symbol("@jilLocal_str"), nothing, "(+ 1 2)")) == 3
+      for (text, line) in ["loc_f(x) = jilLocal\"(sqrt (- x 100))\"" => 1,
+                           "loc_f(x) =\n  jilLocal\"(def y x)\n(for (i (list y))\n (let* ((z i))\n(sqrt (- z 100))))\"" => 5]
+        eval_julia(text)
+        let frames = try Base.invokelatest(Main.loc_f, 1) catch; stacktrace(catch_backtrace()) end
+          @test any(f -> basename(String(f.file)) == "local.jl" && f.line == line, frames)
+          @test !any(f -> basename(String(f.file)) == "ToJulia.jl", frames)
+        end
+      end
+      @test occursin("local.jl:3", sprint(showerror, error_of(() -> eval_julia("\n\nf(x) = jilLocal\"(if)\""))))
+    end
+  end
+  @testset "Locations are the ones of the user" begin
+    let
+      files(ast) = Symbol[]
+      files(ast::LineNumberNode) = [ast.file]
+      files(ast::Expr) = collect(Symbol, Iterators.flatmap(files, ast.args))
+      for text in ["(let ((a 1)) a)", "(let* ((a 1) (b a)) b)", "(letrec ((f (lambda (x) x))) (f 1))",
+                   "(let-values (((a b) (values 1 2))) a)", "(for (x (list 1 2)) x)", "(let loop ((i 0)) (if (< i 3) (loop (+ i 1)) i))",
+                   "(do ((i 0 (+ i 1))) ((> i 3) i) i)", "(case 1 ((1) 2) (else 3))", "(guard (e (true 1)) (error \"a\"))",
+                   "(module-def Base (loc_q x) x)", "(struct loc_s a b)", "(mutable-struct loc_s a b)"]
+        @test all(==(:var"user.jl"), files(macroexpand(Main, JiL.lang_parse(text, "user.jl", 1, 0, :all)[1].args[end])))
+      end
+      # The step of a do comes from the macro and not from the user.
+      include_string(Main, "(def (loc_do)\n(do ((i 0 (+ i 'a)))\n((> i 3))\n(list i)\n(list i)))", "user.jl")
+      let frames = try Base.invokelatest(Main.loc_do) catch; stacktrace(catch_backtrace()) end
+        @test first(f for f in frames if basename(String(f.file)) == "user.jl").line == 2
+      end
+    end
   end
   @testset "Typed parameters are local" begin
     @test eval_jil("(def typed-g 0)
@@ -1521,6 +1680,14 @@ end
     @test eval_jil("(list (floor -7/2) (ceiling -7/2) (truncate -7/2) (round -7/2) (round 5/2))") == list(-4, -3, -3, -4, 2)
     @test eval_jil("(floor (big 1e30))") == big(1e30) && eval_jil("(ceiling 100000000000000000000)") == big(10)^20
     @test_throws "InexactError" eval_jil("(floor 1e30)")
+  end
+  @testset "Tolerance of rationalize" begin
+    @test eval_jil("(list (rationalize 0.3 1/10) (rationalize 0.3 0.1) (rationalize 0.5))") == list(1//3, 1//3, 1//2)
+    @test eval_jil("(rationalize (complex 0.5 0.3) 0.1)") == 1//2 + 1//3*im
+    @test eval_jil("(rationalize Int32 0.5)") === Int32(1)//Int32(2)
+    # The function in Base does not change.
+    @test_throws MethodError Base.rationalize(0.3, 1//10)
+    @test all(m -> m.module !== JiL, methods(Base.rationalize))
   end
   @testset "Comparisons with any number of arguments" begin
     let rng = Xoshiro(2), ops = ["=" => ==, "<" => <, ">" => >, "<=" => <=, ">=" => >=]

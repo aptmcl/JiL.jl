@@ -15,6 +15,8 @@ However, JiL is much more than just that. In the good tradition of Lisp, we plan
 
 ## Installation
 
+JiL needs Julia 1.12 or later.
+
 Install with the Julia package manager [Pkg](https://pkgdocs.julialang.org/):
 
 ```jl
@@ -478,7 +480,7 @@ and so does one that is preceded by a quote or a backquote. Everything else is J
 write Julia code that starts with a parenthesis, precede it with a space. As `'('` is a
 Julia character, a quoted list that starts with another quote needs a space between them,
 as in `'( 'a b)`. Files whose first
-line is `#lang:jil` only have JiL forms.
+line is `#lang:jil` only have JiL forms. That line cannot have anything else, except spaces.
 
 The JiL comments can also be used between forms, either at the beginning of a line or after
 a JiL form:
@@ -493,6 +495,28 @@ a JiL form:
 This means that a semicolon after a JiL form does not separate it from other code in the
 same line. When there is no `|#`, `#|` starts a Julia comment, so that lines such as
 `#| echo: false` keep their meaning.
+
+JiL forms can also be inside Julia code, in the string macro `jilLocal`. They can use and
+assign the local variables of the Julia code, while their definitions are only visible inside
+the string:
+
+```jl
+julia> function scale(v, n)
+         jilLocal"(map (lambda (x) (* n x)) v)"
+       end
+scale (generic function with 1 method)
+
+julia> scale([1, 2], 3)
+2-element Vector{Int64}:
+ 3
+ 6
+```
+
+As in Julia, a function that assigns a global variable needs to declare it, as in
+`jilLocal"(global x) (set! x 1)"`. A local variable of Julia with the name of a JiL macro or
+special form, e.g., `when`, can be used in the string, but not called. On the other hand, the string macro `jilEval` evaluates
+the forms at the toplevel of the module, even when it is inside, e.g., a `let`. Thus, its
+definitions are global, it does not use local variables, and it cannot be used inside a function.
 
 ## Literals
 
@@ -675,7 +699,7 @@ julia> (inc 5)
 ```
 
 A few names have different meanings in JiL and in Julia: `floor`, `round`, `truncate`,
-`display`, `write`, and `values`. In Julia code, they are the ones from Julia and, in
+`rationalize`, `display`, `write`, and `values`. In Julia code, they are the ones from Julia and, in
 JiL forms, they are the ones from JiL:
 
 ```scheme

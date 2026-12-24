@@ -99,6 +99,18 @@ Base.show(io::IO, s::MacroScope) = show(io, s.parent)
 
 top_scope(s::MacroScope) = top_scope(s.parent)
 
+#=
+The scope of the Julia code that surrounds JiL code (see @jilLocal_str). Its variables are
+not known, so it is Julia that finds out which ones are local.
+=#
+struct JuliaScope <: Scope
+  parent::ModuleScope
+end
+
+Base.show(io::IO, s::JuliaScope) = show(io, s.parent)
+
+top_scope(s::JuliaScope) = s.parent
+
 # In (global (def v init)), only v is global, not the definitions in init.
 value_scope(s::Scope) = s
 value_scope(s::GlobalScope{LocalScope}) = s.evaluated ? s : s.parent
@@ -245,6 +257,9 @@ islocal(name, scope::LocalScope) =
   haskey(scope.defs, name) ?
     scope.defs[name] !== declared_global :
     islocal(name, scope.parent)
+
+get_binding(name, scope::JuliaScope) = get_binding(name, scope.parent)
+islocal(name, scope::JuliaScope) = true
 
 add_binding!(name, init, scope::GlobalScope) =
   add_binding!(name, init, top_scope(scope))
@@ -398,12 +413,21 @@ announce!(name, scope::MacroScope) =
 announce!(name, scope::GlobalScope) =
   announce!(name, top_scope(scope))
 
+# With a quoted expression, the location would be in this file and not in the user's.
+located_block(statements) =
+  Expr(:block, current_loc[], statements...)
+
+# The forms that a macro creates, e.g., the step of a do, are in the line of its call and
+# not in the line of the previous statement.
+statement_loc(form) = nothing
+statement_loc(form::List) = loc_or_current(form)
+
 # A sequence of statements, each preceded by its source location when known.
 tojulia_body(forms, scope) =
   let res = Any[]
     announce_definitions!(forms, scope)
     for form in forms
-      let l = sourced_loc(form)
+      let l = statement_loc(form)
         isnothing(l) || push!(res, l)
         push!(res, tojulia(form, scope))
       end
@@ -434,6 +458,18 @@ undo_if_failed!(f, scope::ModuleScope) =
 
 tojulia_toplevel(form, mod::Module) =
   tojulia_toplevel(form, find_or_create_JiL_scope(mod))
+
+# The forms that are inside Julia code. As these cannot have toplevel expressions, the ones
+# that were lifted are immediately evaluated.
+tojulia_local(forms, mod::Module) =
+  let scope = find_or_create_JiL_scope(mod)
+    undo_if_failed!(scope) do
+      let ast = tojulia(list(:let, nil, forms...), JuliaScope(scope))
+        foreach(form -> Core.eval(mod, form), take_lifted!(scope))
+        ast
+      end
+    end
+  end
 
 take_lifted!(scope) =
   let lifted_forms = top_scope(scope).lifted_forms,
@@ -642,7 +678,7 @@ is_shadowed(op, scope) =
   op in toplevel_forms && is_local(op, scope)
 
 # Whether the name is a local variable or macro.
-is_local(name, scope::ModuleScope) = false
+is_local(name, scope::Union{ModuleScope, JuliaScope}) = false
 is_local(name, scope::LocalScope) =
   haskey(scope.defs, name) ?
     scope.defs[name] !== declared_global :
@@ -918,7 +954,9 @@ tojulia(::Val{:defconst}, expr, scope) =
 tojulia(::Val{:var"module-def"}, (mod, sig, body...), scope) =
   let (name, parameters) = (sig.head, sig.tail),
       (params, body, body_scope) = function_parameters(sig.tail, body_form(:var"module-def", body), scope)
-    :($(tojulia(mod, scope)).$(tojulia_var(name, scope))($(params...),) = $(tojulia(body, body_scope)))
+    Expr(:(=),
+         Expr(:call, Expr(:., tojulia(mod, scope), QuoteNode(tojulia_var(name, scope))), params...),
+         located_block([tojulia(body, body_scope)]))
   end
 
 # Conditional expressions. The located blocks let errors inside a branch
@@ -969,12 +1007,12 @@ struct_field(slot, scope) =
 
 tojulia(::Val{:struct}, (name_super, slots...), scope) =
   let (jname, super, slots) = struct_data(name_super, slots, scope)
-    :(struct $jname <: $(super); $(slots...) end)
+    Expr(:struct, false, Expr(:<:, jname, super), located_block(slots))
   end
 
 tojulia(::Val{:var"mutable-struct"}, (name_super, slots...), scope) =
   let (jname, super, slots) = struct_data(name_super, slots, scope)
-    :(mutable struct $jname <: $(super); $(slots...) end)
+    Expr(:struct, true, Expr(:<:, jname, super), located_block(slots))
   end
 
 
@@ -1261,9 +1299,7 @@ tojulia(::Val{:let}, forms, scope) =
         names = [tojulia_var(head(bind), scope) for bind in binds],
         inits = [tojulia(head(tail(bind)), scope) for bind in binds],
         scope = new_local_scope(names, scope)
-      :(let ($(names...),) = ($(inits...),)
-        $(tojulia_body(body, scope)...)
-        end)
+      Expr(:let, simultaneous_assignment(names, inits), located_block(tojulia_body(body, scope)))
     end
 
 tojulia_named_let((name, bindings, body...), scope) =
@@ -1443,9 +1479,8 @@ tojulia(::Val{:var"let*"}, (binds, body...), scope) =
             ([:($(name) = $(init)), julia_binds...], scope)
           end
     let (julia_binds, body_scope) = tojulia_binds(binds, scope)
-      :(let $(julia_binds...)
-         $(tojulia_body(body, join_scopes(body_scope, scope))...)
-        end)
+      Expr(:let, Expr(:block, julia_binds...),
+           located_block(tojulia_body(body, join_scopes(body_scope, scope))))
     end
   end
 
@@ -1469,7 +1504,8 @@ tojulia(::Val{:for}, ((name, seq), body...), scope) =
   let jname = tojulia_var(name, scope),
       jseq = tojulia(seq, scope),
       body_scope = new_local_scope([jname], scope)
-    :(for $jname in $jseq; $(tojulia_body((body_form(:for, body),), body_scope)...) end)
+    Expr(:for, Expr(:(=), jname, jseq),
+         located_block(tojulia_body((body_form(:for, body),), body_scope)))
   end
 
 # Modules
