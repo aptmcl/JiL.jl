@@ -1,5 +1,6 @@
 
 export with, ThreadLocalParameter
+using Base.ScopedValues: ScopedValues, ScopedValue
 
 #=
 Names that JiL and Base define differently. If JiL exported them, they would be
@@ -22,38 +23,98 @@ for name in names_shared_with_base
   @eval jil_version(::typeof(Base.$name)) = $name
 end
 
-function with(f, p, newvalue)
-  oldvalue = p()
-  p(newvalue)
-  try
-    f()
-  finally
-    p(oldvalue)
-  end
+#=
+In JiL, a comparison accepts any number of arguments. As Julia code might depend on the
+identity of these functions, e.g., in methods for typeof(<), they are only replaced when
+they are called, either by the compiler or by apply. The calls with one or two arguments
+are the same in Julia, e.g., (< 2) is a function.
+=#
+const comparison_names = (:<, :>, :<=, :>=, :≤, :≥)
+
+struct Chained{F} <: Function
+  op::F
 end
 
-with(f, p, newvalue, others...) =
-  with(p, newvalue) do
-    with(f, others...)
+(c::Chained)(args...) = chained(c.op, args...)
+
+chained(op) = true
+chained(op, a) = true
+chained(op, a, b) = op(a, b)
+chained(op, a, b, c) = op(a, b) && op(b, c)
+# Not recursive because (apply < l) might have thousands of arguments.
+chained(op, a, b, c, d...) =
+  let args = (c, d...)
+    chained(op, a, b, c) && all(i -> op(args[i], args[i + 1]), 1:length(args)-1)
   end
 
-# Mutable just to have identity: parameters are keys of the task-local storage,
-# and immutable ones with the same initial value would be the same key.
-mutable struct ThreadLocalParameter{T}
-  const value::T
+variadic(f) = f
+for op in (<, >, <=, >=)
+  @eval variadic(::typeof($op)) = $(Chained(op))
 end
 
-(p::ThreadLocalParameter{T})() where T = get(task_local_storage(), p, p.value)::T
-(p::ThreadLocalParameter{T})(newvalue::T) where T = task_local_storage(p, newvalue)::T
+#=
+A parameter has a value that parameterize replaces during a computation, including the
+tasks that it starts. The Ref allows (p value), which changes the current value. The
+converter is applied to all values.
+=#
+struct Parameter{T,F}
+  binding::ScopedValue{Base.RefValue{T}}
+  converter::F
+  Parameter{T}(value, converter=identity) where {T} =
+    new{T,typeof(converter)}(ScopedValue(Ref{T}(converter(value))), converter)
+end
 
+# Parameter{Int}(1) only accepts integers, but the compiler knows the type of its value.
+Parameter(value, converter=identity) = Parameter{Any}(value, converter)
 
-const var"*print-readably*" = ThreadLocalParameter{Bool}(false)
+const ThreadLocalParameter = Parameter # The previous name
 
-const var"*print-escape*" = ThreadLocalParameter{Bool}(true)
+(p::Parameter)() = p.binding[][]
+(p::Parameter)(value) = p.binding[][] = p.converter(value)
 
-const var"*print-level*" = ThreadLocalParameter{Union{Int,Nothing}}(nothing)
+Base.show(io::IO, p::Parameter) = print(io, "Parameter(", repr(p()), ")")
 
-const var"*print-length*" = ThreadLocalParameter{Union{Int,Nothing}}(nothing)
+"""
+    with(f, parameter, value, ...)
+
+Call `f` while each parameter has the value that follows it. Besides the ones of JiL, a
+parameter is anything where `p()` is the current value and `p(value)` changes it.
+"""
+with(f, parameters_and_values...) = with_bindings(f, new_bindings(parameters_and_values...)...)
+
+# The usual case. It only selects one method at run time when the parameter is not a constant,
+# which is 4 times faster. Without F, Julia would not specialize it for each f.
+with(f::F, p, value) where {F} = with_binding(f, new_binding(p, value)...)
+
+# Recursive, so that the compiler knows the type of each binding. All values are converted
+# before the first one is bound.
+new_bindings() = ()
+new_bindings(p, value, others...) = (new_binding(p, value), new_bindings(others...)...)
+
+new_binding(p, value) = p => value
+new_binding(p::Parameter{T}, value) where {T} = p.binding => Ref{T}(p.converter(value))
+
+with_bindings(f) = f()
+with_bindings(f, binding, others...) = with_binding(() -> with_bindings(f, others...), binding...)
+
+with_binding(f, scoped::ScopedValue, value) = ScopedValues.with(f, scoped => value)
+with_binding(f, p, value) =
+  let previous = p()
+    p(value)
+    try
+      f()
+    finally
+      p(previous)
+    end
+  end
+
+const var"*print-readably*" = Parameter(false)
+
+const var"*print-escape*" = Parameter(true)
+
+const var"*print-level*" = Parameter(nothing)
+
+const var"*print-length*" = Parameter(nothing)
 
 #=
 The JiL error object, in the R7RS mold: a message plus irritants (a list,

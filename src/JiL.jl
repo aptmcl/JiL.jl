@@ -8,6 +8,7 @@ include("Sourced.jl")
 include("ToJulia.jl")
 include("JiLParser.jl")
 include("LangParser.jl")
+include("Library.jl")  # The part of the library written in Julia
 include("Backtraces.jl")
 include("JOS.jl")    # The JiL Object System, written in Julia
 

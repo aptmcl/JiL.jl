@@ -41,6 +41,7 @@ Base.isempty(lst::Nil) = true
 Base.isempty(lst::Cons) = false
 
 Base.firstindex(lst::List) = 1
+Base.lastindex(lst::List) = length(lst)
 
 Base.getindex(lst::Nil, i) = throw(BoundsError(lst, i))
 Base.getindex(lst::Cons, i) =
@@ -102,7 +103,6 @@ head(x::Pair{A,D}) where {A,D} = x.car::A
 tail(x::Pair{A,D}) where {A,D} = x.cdr::D
 
 Base.first(x::Cons) = x.head
-Base.Iterators.drop(x::Cons, n::Integer) = n == 0 ? x : drop(x.tail, n-1)
 Base.iterate(l::List, ::Nil) = nothing
 Base.iterate(l::List, state::Cons = l) = state.head, unsourced(state.tail)
 
@@ -147,34 +147,30 @@ identical(x::Cons{E}, y::Cons{E}) where {E} =
     x === y
   end
 
-print_type = false
+Base.show(io::IO, ::Nil) = print(io, "()")
+Base.show(io::IO, l::Union{Cons, Pair}) = print_list(e -> show_maybe_symbol(io, e), io, l)
 
-Base.show(io::IO, lst::Nil) = 
-  print_type ? 
-    print(io, "List()") :
-    print(io, "()")
-Base.show(io::IO, lst::Cons{T}) where T =
+show_maybe_symbol(io, e) = show(io, e)
+show_maybe_symbol(io, e::Symbol) = print(io, e)
+
+# A loop, as a recursion on the tail would overflow the stack.
+print_list(print_element, io, l) =
   begin
-    print_type ?
-      print(io, "List{$T}(") :
-      print(io, "(")
-    show_maybe_symbol(io, head(lst))
-    for e in tail(lst)
-      #print(io, ", ")
-      print(io, " ")
-      show_maybe_symbol(io, e)
+    print(io, "(")
+    print_element(head(l))
+    let rest = unsourced(tail(l))
+      while rest isa Union{Cons, Pair}
+        print(io, " ")
+        print_element(head(rest))
+        rest = unsourced(tail(rest))
+      end
+      if !(rest isa Nil)
+        print(io, " . ")
+        print_element(rest)
+      end
     end
     print(io, ")")
   end
-show_maybe_symbol(io, e) =
-  e isa Symbol ? 
-    print(io, e) :
-    show(io, e)
-
-Base.show(io::IO, p::Pair{A,D}) where {A,D} = 
-  print_type ?
-    print(io, "Pair{$A,$D}($(p.car) . $(p.cdr))") :
-    print(io, "($(p.car) . $(p.cdr))")
 
 Base.length(l::Nil) = 0
 Base.length(l::Cons) =
@@ -187,11 +183,19 @@ Base.length(l::Cons) =
 
 Base.last(l::Cons) = foldl((_, e) -> e, l)
 
-Base.map(f::Base.Callable, lst::List) = list_from_lists(f(e) for e in lst)
-Base.map(f::Base.Callable, lst1::List, lst2::List) = list_from_lists(f(e1, e2) for (e1, e2) in zip(lst1, lst2))
-Base.map(f::Base.Callable, lst1::List, lst2::List, lst3::List) = list_from_lists(f(e1, e2, e3) for (e1, e2, e3) in zip(lst1, lst2, lst3))
-Base.map(f::Base.Callable, lst1::List, lst2::List, lst3::List, lst4::List) = list_from_lists(f(e1, e2, e3, e4) for (e1, e2, e3, e4) in zip(lst1, lst2, lst3, lst4))
-Base.filter(f::Function, lst::List) = list_from_lists(e for e in lst if f(e))
+# The function might be any callable object, e.g., a generic function of the object system.
+Base.map(f, lst::List) = list_from_lists(f(e) for e in lst)
+Base.map(f, lst::List, lsts::List...) = list_from_lists(f(es...) for es in zip(lst, lsts...))
+Base.filter(f, lst::List) = list_from_lists(e for e in lst if f(e))
+
+# The elements keep their types, while the vectors of Julia convert, e.g., 1 and 2.5 to floats.
+# The type is computed separately because [e for e in elts] takes much longer to compile.
+vector_from(elts) =
+  let elts = collect(Any, elts)
+    convert(Vector{isempty(elts) ? Any : foldl(widened, elts; init=Union{})}, elts)
+  end
+
+widened(T, e) = e isa T ? T : Base.promote_typejoin(T, typeof(e))
 
 # This amounts to type piracy, so let's avoid it.
 #Base.cat() = list()

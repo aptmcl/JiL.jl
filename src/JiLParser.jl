@@ -253,7 +253,7 @@ read_dispatch(r) =
 read_vector(r) =
   let line = r.line,
       elts = read_list(r, delimiters[read_char(r)])
-    elts isa List ? vcat(elts...) : read_error(r, "a vector cannot have a dot", line)
+    elts isa List ? vector_from(elts) : read_error(r, "a vector cannot have a dot", line)
   end
 
 const character_names = Dict(
@@ -378,8 +378,8 @@ number(text; base=10, decimal=float_decimal) =
 
 # Just like in Julia, the type depends on the number.
 integer(text, base) =
-  occursin(integer_regexes[base], text) ?
-    @something(tryparse(Int, text; base), tryparse(Int128, text; base), parse(BigInt, text; base)) :
+  occursin(get(integer_regexes, base, r"\A[+-]?[0-9a-zA-Z]+\z"), text) ?
+    @something(tryparse(Int, text; base), tryparse(Int128, text; base), tryparse(BigInt, text; base), Some(nothing)) :
     nothing
 
 fraction(text, base) =

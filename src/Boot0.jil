@@ -32,7 +32,7 @@
 ;; 3.2. Disjointness of types
 ;; No object satisfies more than one of the following predicates:
 (def (boolean? obj) (isa obj Bool))
-(def (bytevector? obj) (isa obj Vector{Unsigned}))
+(def (bytevector? obj) (isa obj (julia "Vector{UInt8}")))
 (def (char? obj) (isa obj Char))
 ;;eof-object?
 (def (null? lst) (isa lst Nil))
@@ -145,7 +145,7 @@
 ;;Math
 (export ;;+nan.0 -nan.0 +inf.0 -inf.0 These are now literals
         zero? positive? negative? odd? even? 
-        real? complex? rational? integer? 
+        number? real? complex? rational? integer?
         exact? inexact? exact-integer?
         finite? infinite? nan? 
         exact-integer-sqrt exact
@@ -169,14 +169,15 @@
 (def (even? n) (iseven n))
 ;; In Scheme we have the following implications
 ;; integer? => rational? => real? => complex?
-(def (integer? obj) (isinteger obj))
-(def (rational? obj) (or (isa obj Rational) (isa obj Integer)))
-(def (real? obj) (isreal obj))
-(def (complex? obj) (isa obj Number))
-(def (number? obj) (isa obj Number))
-(def (exact? obj) (or (isa obj Integer) (isa obj Rational))) ;; Not exactly correct ...
+(def (integer? obj) (and (number? obj) (isinteger obj)))
+(def (rational? obj) (and (real? obj) (isfinite obj)))
+(def (real? obj) (and (number? obj) (isreal obj)))
+;; In Julia, but not in Scheme, booleans are numbers. Also, string->number returns false for invalid strings.
+(def (number? obj) (and (isa obj Number) (not (boolean? obj))))
+(def (complex? obj) (number? obj))
+(def (exact? obj) (or (exact-integer? obj) (isa obj Rational))) ;; Not exactly correct ...
 (def (inexact? obj) (isa obj AbstractFloat))
-(def (exact-integer? obj) (isa obj Integer))
+(def (exact-integer? obj) (and (isa obj Integer) (not (boolean? obj))))
 (def (finite? obj) (isfinite obj))
 (def (infinite? obj) (isinf obj))
 (def (nan? obj) (isnan obj))
@@ -185,8 +186,6 @@
   (let ((r (isqrt n)))
     (tuple r (- n (* r r)))))
 
-(def (exact x) (Int x)) ;; Incorrect
-
 (def (floor/ n1 n2) (fldmod n1 n2))
 (def (floor-quotient n1 n2) (fld n1 n2))
 (def (floor-remainder n1 n2) (mod n1 n2))
@@ -194,68 +193,66 @@
 (def (truncate-quotient n1 n2) (div n1 n2))
 (def (truncate-remainder n1 n2) (rem n1 n2))
 
-;;Restricted to Real so that the methods that users add to Base's functions are also used
-(def (floor (:: n Real)) ((. Base floor) Int n))
-(def (ceiling n) (ceil Int n))
-(def (truncate (:: n Real)) (trunc Int n))
-(def (round (:: n Real)) ((. Base round) Int n))
+;;exact, floor, ceiling, truncate, and round are defined in Library.jl
 
 (def (expt b e) (^ b e))
 (def (square n) (* n n))
 
 (module-def Base (rationalize x y) (julia "Base.rationalize(x, tol=y)"))
 
-(module-def Base (<= a b (... cs)) (and (<= a b) (<= b (... cs))))
-
-(def (= a b) (== a b))
+(def (= (... args)) (chained == (... args)))
 
 ;; 6.8 Vectors
 (def (make-vector k) (julia "Vector{Any}(undef, k)"))
 (def (make-vector k init) (julia "Vector{Any}([init for i in 1:k])"))
-(def (vector (... args)) ((. Base vect) (... args)))
+(def (vector) (julia "Any[]"))
+(def (vector (... args)) (collect args)) ;;Not Base.vect, as it converts, e.g., 1 and 2.5 to floats
 (def (vector-length v) (length v))
 (def (vector-ref v i) (getindex v (+ i 1)))
 (def (vector-set! v i val) (setindex! v val (+ i 1)))
 (def (vector->list vector) (list (... vector)))
 (def (vector->list vector start) (list (... (julia "vector[start+1:end]"))))
 (def (vector->list vector start stop) (list (... (julia "vector[start+1:stop]"))))
-(def (list->vector list) ((. Base vect) (... list)))
+(def (list->vector list) (vector_from list))
 (def (vector->string vector) (string (... vector)))
 (def (vector->string vector start) (string (... (julia "vector[start+1:end]"))))
 (def (vector->string vector start stop) (string (... (julia "vector[start+1:stop]"))))
-(def (string->vector string) ((. Base vect) (... string)))
-(def (string->vector string start) (julia "[string[start+1:end]...]"))
-(def (string->vector string start stop) (julia "[string[start+1:stop]...]"))
+(def (string->vector string) (collect string)) ;;The indexes of strings are bytes, but the ones of vectors are characters
+(def (string->vector string start) (vector-copy (collect string) start))
+(def (string->vector string start stop) (vector-copy (collect string) start stop))
 (def (vector-copy vector) (julia "vector[1:end]"))
 (def (vector-copy vector start) (julia "vector[start+1:end]"))
 (def (vector-copy vector start stop) (julia "vector[start+1:stop]"))
-(def (vector-copy! to at from) (copyto! to (+ at 1) from 1 (- (length to) at)))
-(def (vector-copy! to at from start) (copyto! to (+ at 1) from (+ start 1) (- (length to) at)))
+(def (vector-copy! to at from) (copyto! to (+ at 1) from 1 (length from)))
+(def (vector-copy! to at from start) (copyto! to (+ at 1) from (+ start 1) (- (length from) start)))
 (def (vector-copy! to at from start stop) (copyto! to (+ at 1) from (+ start 1) (- stop start)))
 (def (vector-fill! vector fill) (fill! vector fill))
-(def (vector-fill! vector fill start) (julia "fill!(@view(a[start+1,end]), fill)"))
-(def (vector-fill! vector fill start stop) (julia "fill!(@view(a[start+1,stop]), fill)"))
-(export make-vector vector vector-length vector-ref vector-set! vector->list list->vector vector->string string->vector vector-copy vector-copy!)
+(def (vector-fill! vector fill start) (vector-fill! vector fill start (length vector)))
+(def (vector-fill! vector fill start stop)
+  (begin
+    (julia "fill!(@view(vector[start+1:stop]), fill)")
+    vector))
+(export make-vector vector vector-length vector-ref vector-set! vector->list list->vector vector->string string->vector vector-copy vector-copy! vector-fill!)
 
 
 ;; Strings
 (export string=? string->symbol symbol->string string->number number->string string-ci=?)
 
-;; Needs to be generalized
-(def (string=? s1 s2) (== s1 s2))
+(def (string=? (... strings)) (chained == (... strings)))
 
 (def (string->symbol s) (Symbol s))
 
 (def (symbol->string s) (String s))
 
-(def (string->number s (kw base 10)) (@something (tryparse Int s (kw base base)) (tryparse Float64 s)))
+(def (string->number s (kw base 10)) (string_to_number s base))
 
-(def (number->string n (kw base 10)) (string n (kw base base)))
+(def (number->string n (kw base 10)) (number_to_string n base))
 
 (def (string-ci=? s1 s2) (julia "Unicode.isequal_normalized(s1, s2, casefold=true)"))
+(def (string-ci=? (... strings)) (chained string-ci=? (... strings)))
 
 ;; Parameters
 (export make-parameter)
 
 (def (make-parameter init (kw converter identity))
-  (ThreadLocalParameter (converter init)))
+  (Parameter init converter))

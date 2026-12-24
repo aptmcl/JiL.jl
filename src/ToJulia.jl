@@ -484,7 +484,7 @@ tojulia(form::AbstractString, scope) = form
 
 tojulia(form::Nil, scope) = form
 
-tojulia(form::Array, scope) = form
+tojulia(form::Array, scope) = strip_sourced(form)
 
 export Keyword
 struct Keyword
@@ -573,10 +573,12 @@ The functions used by the generated code need to be independent of the scope whe
 placed, because its variables might have the same names, e.g., list.
 =#
 const jil_version_ref = GlobalRef(@__MODULE__, :jil_version)
+const variadic_ref = GlobalRef(@__MODULE__, :variadic)
 const list_ref = GlobalRef(@__MODULE__, :list)
 const cons_ref = GlobalRef(@__MODULE__, :cons)
 const append_ref = GlobalRef(@__MODULE__, :append)
 const list_to_vector_ref = GlobalRef(@__MODULE__, Symbol("list->vector"))
+const equal_ref = GlobalRef(@__MODULE__, :(=))
 
 tojulia(form::GlobalRef, scope) = form
 
@@ -689,8 +691,17 @@ tojulia_macrocall(op, args, scope) =
   end
 
 tojulia_functioncall(op, args, scope) =
-  Expr(:call, tojulia(op, scope), tojulia_vector(args, scope)...)
+  let f = tojulia(op, scope),
+      args = tojulia_vector(args, scope)
+    Expr(:call, is_comparison(op) && needs_chaining(args) ? Expr(:call, variadic_ref, f) : f, args...)
+  end
 
+is_comparison(op) = false
+is_comparison(op::Symbol) = op in comparison_names
+
+needs_chaining(args) = !(length(args) in (1, 2)) || any(is_splat, args)
+
+is_splat(arg) = Meta.isexpr(arg, :(...))
 
 
 tojulia(::Val{:(.)}, (inst, field), scope) =
@@ -721,7 +732,11 @@ tojulia(::Val{:quasiquote}, (expr, ), scope) =
 
 # This must also be a function
 tojulia(::Val{:(=)}, args, scope) =
-  :(==($(tojulia_vector(args, scope)...)))
+  let args = tojulia_vector(args, scope)
+    needs_chaining(args) ?
+      Expr(:call, equal_ref, args...) :
+      :(==($(args...)))
+  end
 
 # Syntax for vectors (useful in Julia macros)
 tojulia(::Val{:vect}, args, scope) =

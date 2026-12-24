@@ -77,4 +77,6 @@
                  (list append_ref
                        (qq-expand-list (car x) depth)
                        (qq-expand (cdr x) depth)))))
-    (list 'quote (list x))))
+    (if (vector? x)
+      (list list_ref (qq-expand x depth))
+      (list 'quote (list x)))))

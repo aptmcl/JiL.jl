@@ -41,6 +41,12 @@ strip_sourced(p::Pair) =
   let a = strip_sourced(p.car), d = strip_sourced(p.cdr)
     a === p.car && d === p.cdr ? p : cons(a, d)
   end
+strip_sourced(v::Vector) =
+  all(i -> isassigned(v, i), eachindex(v)) ? # Macros might create vectors without values
+    let elts = Any[strip_sourced(e) for e in v]
+      all(i -> identical(elts[i], v[i]), eachindex(v)) ? v : vector_from(elts)
+    end :
+    v
 strip_sourced(x) = x
 
 # The wrapper is transparent for the list API.

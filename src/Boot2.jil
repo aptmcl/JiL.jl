@@ -129,7 +129,7 @@
          ,(maybe-convert-last-to-list params body))))
 
 (def (apply f args)
-  (f (... args)))
+  ((variadic f) (... args)))
 
 ;; The macros of JiL are not exported because they are available in all JiL code.
 (export apply)
@@ -247,10 +247,7 @@
 
 ;;JiL is explicit because other modules, e.g., Base.ScopedValues, export another with
 (macro parameterize (bindings . body)
-  (if (null? bindings)
-    `(begin ,@body)
-    (let ((binding (car bindings)))
-      `((. JiL with) (lambda () (parameterize ,(cdr bindings) ,@body)) ,(car binding) ,(cadr binding)))))
+  `((. JiL with) (lambda () ,@body) ,@(apply append (map (lambda (binding) (list (car binding) (cadr binding))) bindings))))
 
 
 (export raise)
@@ -296,16 +293,4 @@
 
 (export newline) ;; display and write are not exported, see names_shared_with_base
 
-(def (display obj) (print obj))
-(def (newline) (println))
-(def (write obj)
-  (if (string? obj)
-    (begin
-      (display "\"")
-      (display obj)
-      (display "\""))
-    (if (char? obj)
-      (begin
-        (display "#\\")
-        (display obj))
-      (display obj))))
+(def (newline) (println)) ;; display and write are defined in Library.jl

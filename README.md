@@ -175,7 +175,7 @@ julia> (cons 1 (cons 2 (cons 3 nil)))
 (1 2 3)
 
 julia> (cons 1 (cons 2 3))
-(1 . (2 . 3))
+(1 2 . 3)
 ```
 However, list can symbolically represent non-proper lists through the use of the splat symbol ...
 ```scheme
@@ -511,13 +511,54 @@ julia> (list 1.5f0 99999999999999999999 1/3 #xff #x-1/a #e1.5 #i1/2)
 | `#f`, `#false`, `false` | False |
 | `#\a`, `#\(`, `#\space`, `#\x3bb` | Characters. The names are the ones of R7RS, plus `linefeed`, `nul`, `page` and `rubout` |
 | `"a\tb"` | A string, with the escape sequences of Julia. Contrary to R7RS, there is no semicolon after `\x41` |
-| `#(1 2 3)` | A vector |
+| `#(1 2 3)` | A vector. It is a constant, so use `(vector 1 2 3)` for vectors that are going to be modified |
 | `#:name` | A keyword |
 | `#{a b}#` | A symbol with any characters |
 | `#;form` | Ignores the form |
 | `#0=form`, `#0#` | A form that is used again in the same toplevel form |
 
 A backslash at the end of a line of a string joins it to the next one.
+
+## Library
+
+JiL includes many functions of R7RS. These are the ones that need some explanation:
+
+- The comparisons `=`, `<`, `>`, `<=`, `>=`, `string=?` and `string-ci=?` accept any number of arguments, including
+  in `(apply < l)`. As in Julia, `(< 3)` is the function that compares its argument with 3, and `<` as a value, e.g.,
+  `(sort v (kw lt <))`, is the function from Julia, which only accepts two arguments.
+- The elements of a vector keep their types, so `(vector 1 2.5)` contains an integer and a float, while
+  Julia's `[1, 2.5]` contains two floats. For numerical code, e.g., products with matrices, use elements of a single
+  type, as in `(vector 1.0 2.5)`, or `(vect 1 2.5)`, which is the same as in Julia.
+- `exact` converts a float to the integer or the fraction with the same value.
+- `floor`, `ceiling`, `truncate` and `round` compute an integer, contrary to R7RS. For the usual floats, it is an `Int`,
+  and it is an error if the result does not fit. For these, use, e.g., `(exact x)` or `(floor (big x))`.
+- `string->number` accepts the same syntax as JiL code and returns `false` for all other strings.
+- `write` uses the syntax of JiL code, so that the output can be read again, and `display` shows only the text of
+  strings, characters and symbols:
+
+```scheme
+julia> (write (list "a b" #\c 'd 1/2 (vector 1 "e")))
+("a b" #\c d 1/2 #(1 "e"))
+
+julia> (display (list "a b" #\c 'd))
+(a b c d)
+```
+
+A parameter has a value that changes during the evaluation of the body of `parameterize`, including the tasks that
+are started there. The optional second argument of `make-parameter` converts all values given to the parameter:
+
+```scheme
+julia> (define radix (make-parameter 10 (lambda (x) (if (<= 2 x 16) x (error "invalid radix")))))
+Parameter(10)
+
+julia> (define (show-number n) (number->string n (radix)))
+show-number (generic function with 1 method)
+
+julia> (list (show-number 12) (parameterize ((radix 2)) (show-number 12)))
+("12" "1100")
+```
+
+`(radix 16)` changes the current value.
 
 ## Types and structs
 
