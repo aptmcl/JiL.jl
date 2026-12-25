@@ -531,6 +531,7 @@ These are the other features:
 - `(let-syntax ((name (syntax-rules ...)) ...) body ...)` defines local macros. With `letrec-syntax`, they can use
   each other. A `define-syntax` in a body also defines a local macro.
 - `(syntax-error "message" form ...)`, as a template, reports a wrong use of the macro.
+- A macro can use itself, but it is an error to have more than 1000 macro calls inside each other.
 
 There are some exceptions to hygiene:
 

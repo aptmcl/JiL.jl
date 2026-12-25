@@ -428,7 +428,34 @@ with_rule(pattern, template, call) =
                 (syntax-rules () ((_ () (a ...)) '(a ...)) ((_ (x y ...) (a ...)) (sr-reversed (y ...) (x a ...)))))")
     # Compiling something for each level would take tens of seconds
     @test @elapsed(@test eval_jil("(let () (sr-reversed ($(join(1:200, " "))) ()))") == list(200:-1:1...)) < 10
-    @test occursin("StackOverflowError",
-                   sprint(showerror, error_of(() -> eval_jil("(define-syntax sr-endless (syntax-rules () ((_) (sr-endless)))) (let () (sr-endless))"))))
+    # Overflowing the stack might corrupt the state of Julia
+    eval_jil("(define-syntax sr-endless (syntax-rules () ((_) (sr-endless))))
+              (define-syntax sr-endless-args (syntax-rules () ((_ x ...) (list 0 (sr-endless-args x ... 1)))))
+              (define-syntax sr-self (syntax-rules () ((_ x) (x x))))
+              (define-syntax sr-endless-body (syntax-rules () ((_) (begin (sr-endless-body) (sr-endless-body)))))")
+    @testset "$text" for (text, name) in [
+        "(sr-endless)" => "sr-endless",
+        "(let () (sr-endless))" => "sr-endless",
+        "(let () 0 (sr-endless))" => "sr-endless",
+        "(let () (sr-endless-args) 0)" => "sr-endless-args",
+        "(let () 0 (sr-endless-body))" => "sr-endless-body",
+        "(sr-self sr-self)" => "sr-self",
+        "(let () 0 (sr-self sr-self))" => "sr-self",
+        "(letrec-syntax ((a (syntax-rules () ((_) (b)))) (b (syntax-rules () ((_) (a))))) (a))" => "a"]
+      @test occursin("The expansion of $name has more than 1000 nested macro calls, at none:2",
+                     sprint(showerror, error_of(() -> eval_jil(text))))
+      # The next expansions start again
+      @test eval_jil("(let () 0 (sr-reversed (1 2 3) ()))") == list(3, 2, 1)
+    end
+    # The calls that are in the limit, also when several tasks convert them at the same time
+    let calls(n) = "(let () 0 (sr-reversed ($(join(1:n, " "))) ()))"
+      @test eval_jil(calls(999)) == list(999:-1:1...)
+      @test occursin("nested macro calls", sprint(showerror, error_of(() -> eval_jil(calls(1000)))))
+    end
+    eval_jil("(macro sr-slow () (sleep 0.001) 0) (define-syntax sr-wait (syntax-rules () ((_ x) (let () (sr-slow) x))))")
+    @sync for i in 1:1100
+      @async eval_jil("(sr-wait $i)")
+    end
+    @test eval_jil("(sr-wait 'ok)") === :ok
   end
 end

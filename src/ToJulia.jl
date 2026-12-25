@@ -130,13 +130,14 @@ end
 struct AliasScope <: Scope
   parent::Scope # Not a parameter, as each level of a recursive macro would be another type to compile
   aliases::Dict{Symbol, Alias}
+  nested_expansions::Int # The number of macro calls inside each other that led to this one
 end
 
 # The scopes that do not correspond to a scope in Julia.
 const TransparentScope = Union{MacroScope, AliasScope}
 
 with_parent(s::MacroScope, parent) = MacroScope(parent, s.defs)
-with_parent(s::AliasScope, parent) = AliasScope(parent, s.aliases)
+with_parent(s::AliasScope, parent) = AliasScope(parent, s.aliases, s.nested_expansions)
 
 Base.show(io::IO, s::TransparentScope) = show(io, s.parent)
 
@@ -153,6 +154,10 @@ end
 Base.show(io::IO, s::JuliaScope) = show(io, s.parent)
 
 top_scope(s::JuliaScope) = s.parent
+
+nested_expansions(scope::Union{ModuleScope, JuliaScope}) = 0
+nested_expansions(scope) = nested_expansions(scope.parent)
+nested_expansions(scope::AliasScope) = scope.nested_expansions
 
 # In (global (def v init)), only v is global, not the definitions in init.
 value_scope(s::Scope) = s
@@ -846,7 +851,7 @@ tojulia(form::Symbol, scope) =
   tojulia_var_bound_to(form, get_binding(form, scope), scope)
 
 tojulia_var_bound_to(form, init::JiLSymbolMacro, scope) =
-  tojil_macrocall(init, (), isempty(init.aliases) ? scope : AliasScope(scope, init.aliases))
+  tojil_macrocall(init, (), isempty(init.aliases) ? scope : AliasScope(scope, init.aliases, nested_expansions(scope)))
 
 # The names shared with Base need to be translated, unless they are local variables or
 # the module has its own definition, which might even be, e.g., (def round (. Base round)).

@@ -346,8 +346,19 @@ repetitions(match, names) =
     [merge(match, Dict{Symbol, Any}(zip(names, current))) for current in zip(forms...)]
   end
 
+#=
+A macro that uses itself endlessly would overflow the stack, which might corrupt the state of
+Julia. The simplest macros only do it after more than 2000 levels. The ones with many nested
+forms in the template might still overflow the stack before this limit.
+=#
+const max_nested_expansions = 1000
+
+is_too_nested(scope) = nested_expansions(scope) >= max_nested_expansions
+
 # The expansion of the macro call and the scope where it must be converted.
 expand_syntax(syntax, args, scope) = begin
+  is_too_nested(scope) &&
+    syntax_error("The expansion of $(syntax.base) has more than $max_nested_expansions nested macro calls")
   for rule in syntax.rules.rules
     let match = matches(rule.pattern, args, syntax.rules, scope)
       isnothing(match) || return expansion(rule, match, syntax.rules, scope)
@@ -360,9 +371,9 @@ expansion(rule, match, rules, scope) =
   let aliases = Dict{Symbol, Symbol}(name => gensym(name) for name in rule.inserted),
       form = instantiate(rule.parsed, match, aliases)
     form,
-    isempty(aliases) ?
-      scope :
-      AliasScope(scope, Dict{Symbol, Alias}(new => Alias(name, rules.scope) for (name, new) in aliases))
+    AliasScope(scope,
+               Dict{Symbol, Alias}(new => Alias(name, rules.scope) for (name, new) in aliases),
+               nested_expansions(scope) + 1)
   end
 
 #=
@@ -431,11 +442,12 @@ expanded_form(form::Cons, scope) =
     end
 
 # An error is only reported when the form is converted, as the operator might have another meaning then.
+# However, an endless macro must stop here, as its template might have many calls to expand.
 expansion_or_nothing(form, scope) =
   try
     body_expansion(form.head, form.tail, scope)
   catch e
-    e isa ErrorException ? nothing : rethrow()
+    e isa ErrorException && !is_too_nested(scope) ? nothing : rethrow()
   end
 
 has_expansion(op, scope) = false
