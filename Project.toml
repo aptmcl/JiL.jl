@@ -1,6 +1,6 @@
 name = "JiL"
 uuid = "20193457-2d4f-441d-9a0a-984def152164"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["António Menezes Leitão <antonio.menezes.leitao@gmail.com>"]
 
 [deps]

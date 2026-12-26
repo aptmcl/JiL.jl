@@ -24,6 +24,9 @@ JiL is not a registered package, so install it from its repository with the Juli
 julia> using Pkg; Pkg.add(url="https://github.com/aptmcl/JiL.jl")
 ```
 
+This installs the latest development version. For a specific release, add its tag, e.g., `rev="v0.2.0"`, after the `url`.
+The changes in each release are in [NEWS.md](NEWS.md).
+
 ## Usage
 
 ```jl
